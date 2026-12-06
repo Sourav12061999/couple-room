@@ -2,6 +2,11 @@ name: Publish Mac beta
 
 on:
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Sign the Mac beta and deploy to Cloudflare
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -16,7 +21,8 @@ jobs:
     uses: ./.github/workflows/checks.yml
 
   backend:
-    needs: checks
+    if: inputs.publish
+    needs: mac
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -42,7 +48,7 @@ jobs:
         run: bash tools/deploy-backend.sh
 
   mac:
-    needs: backend
+    needs: checks
     runs-on: macos-26
     timeout-minutes: 55
     env:
@@ -62,7 +68,11 @@ jobs:
             -derivedDataPath "$RUNNER_TEMP/couple-build" \
             CODE_SIGNING_ALLOWED=NO "COUPLE_API_URL=$COUPLE_API_URL" \
             'ARCHS=arm64 x86_64' ONLY_ACTIVE_ARCH=NO
+          app="$RUNNER_TEMP/couple-build/Build/Products/Release/CoupleRoom.app"
+          [[ $(/usr/libexec/PlistBuddy -c 'Print :CoupleAPIURL' "$app/Contents/Info.plist") == "$COUPLE_API_URL" ]]
+          xcrun lipo -verify_arch arm64 x86_64 "$app/Contents/MacOS/CoupleRoom"
       - name: Sign, notarize, and package
+        if: inputs.publish
         env:
           MAC_CERTIFICATE_BASE64: ${{ secrets.MAC_CERTIFICATE_BASE64 }}
           MAC_CERTIFICATE_PASSWORD: ${{ secrets.MAC_CERTIFICATE_PASSWORD }}
@@ -75,6 +85,7 @@ jobs:
             "$RUNNER_TEMP/couple-build/Build/Products/Release/CoupleRoom.app" \
             "$license" artifacts/couple-room-mac.zip
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: inputs.publish
         with:
           name: couple-room-mac
           path: artifacts/couple-room-mac.zip
@@ -82,7 +93,7 @@ jobs:
           compression-level: 0
 
   downloads:
-    needs: mac
+    needs: backend
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:

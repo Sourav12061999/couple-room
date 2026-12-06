@@ -19,18 +19,20 @@ The debug Apple targets use `http://localhost:8787`. The local Worker returns a 
 
 ## Hosted Mac beta
 
-The Astro download page and application API use separate Cloudflare Workers. Release builds use the hosted HTTPS API. The download page currently offers the local test ZIP. The release workflow replaces it with the notarized Mac beta once the signed archive and backend checks pass. [Download page](https://couple-room-downloads.sourav-das120699.workers.dev/) · [Hosted API health](https://couple-watch-room.sourav-das120699.workers.dev/health)
+The Astro download page and application API use separate Cloudflare Workers. Release builds use the hosted HTTPS API. The download page offers the local test ZIP until the signed archive and backend checks pass for the first notarized Mac beta. [Download page](https://couple-room-downloads.sourav-das120699.workers.dev/) · [Hosted API health](https://couple-watch-room.sourav-das120699.workers.dev/health)
 
 The workflow publishes through Workers Static Assets with a 25 MiB limit per download. The local test site can also use R2 when enabled. `PUBLIC_IPAD_TESTFLIGHT_URL` can point the iPad button to an existing TestFlight invite. [Cloudflare Static Assets limits](https://developers.cloudflare.com/workers/static-assets/billing-and-limitations/) · [TestFlight invites](https://developer.apple.com/help/app-store-connect/test-a-beta-version/invite-external-testers/)
 
 ### Release from your Mac
 
-GitHub Actions runs the Cloudflare tests, migrates D1, and deploys the app API. A hosted macOS runner builds and signs a universal Apple silicon and Intel archive, submits it to Apple, and staples the notarization ticket. The final job publishes Astro and compares the bytes served at `/downloads/mac` with the signed ZIP. Trigger the workflow from the repository or your Mac terminal. [GitHub Actions](https://github.com/Sourav12061999/couple-room/actions) · [Apple Developer ID](https://developer.apple.com/developer-id/)
+GitHub Actions runs the Cloudflare tests first. A hosted macOS runner builds and signs a universal Apple silicon and Intel archive, submits it to Apple, and staples the notarization ticket. The remaining jobs migrate D1, deploy the app API, publish Astro, and compare the download with the signed ZIP. Trigger the workflow from the repository or your Mac terminal. [GitHub Actions](https://github.com/Sourav12061999/couple-room/actions) · [Apple Developer ID](https://developer.apple.com/developer-id/)
 
 ```sh
 gh workflow run release.yml --repo Sourav12061999/couple-room --ref main
 gh run list --repo Sourav12061999/couple-room --workflow release.yml --limit 1
 ```
+
+Pass `-f publish=false` to run the tests and verify the universal Mac build before configuring release credentials.
 
 Set these repository variables under **Settings → Secrets and variables → Actions**.
 
@@ -52,7 +54,7 @@ Add the release credentials under **Repository secrets**.
 | `MAC_CERTIFICATE_BASE64`, `MAC_CERTIFICATE_PASSWORD` | Base64 of the Developer ID Application `.p12` and its export password |
 | `APPLE_NOTARY_KEY_BASE64`, `APPLE_NOTARY_KEY_ID`, `APPLE_NOTARY_ISSUER_ID` | Base64 of the App Store Connect team `.p8`, key ID, and issuer ID |
 
-Set secrets through GitHub or stream them directly from your Mac. Retain the same OTP secret on later deployments.
+Set secrets through GitHub or stream them directly from your Mac. This repository already has the hosted Worker's `OTP_SECRET`. Generate a fresh one only when setting up a separate deployment.
 
 ```sh
 openssl rand -hex 32 | gh secret set OTP_SECRET --repo Sourav12061999/couple-room
