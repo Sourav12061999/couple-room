@@ -25,8 +25,8 @@ if [[ ! -f "$license" || ! -d "$framework" || ! -f "$info" || "$COUPLE_API_URL" 
 fi
 [[ $(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$info") == dev.coupleroom.app ]]
 [[ $(/usr/libexec/PlistBuddy -c 'Print :CoupleAPIURL' "$info") == "$COUPLE_API_URL" ]]
-/usr/bin/lipo -verify_arch arm64 x86_64 "$app/Contents/MacOS/CoupleRoom"
-/usr/bin/lipo -verify_arch arm64 x86_64 "$framework/LiveKitWebRTC"
+/usr/bin/lipo "$app/Contents/MacOS/CoupleRoom" -verify_arch arm64 x86_64
+/usr/bin/lipo "$framework/LiveKitWebRTC" -verify_arch arm64 x86_64
 
 umask 077
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/coupleroom-notary.XXXXXX")
