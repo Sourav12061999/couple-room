@@ -1,0 +1,79 @@
+---
+import '../../styles.css';
+
+const value = import.meta.env.PUBLIC_IPAD_TESTFLIGHT_URL;
+const iPadLink = /^https:\/\/testflight\.apple\.com\/join\/[a-z0-9]+\/?$/i.test(value ?? '') ? value : undefined;
+const notarizedMac = import.meta.env.PUBLIC_MAC_NOTARIZED === 'true';
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#171827" />
+    <meta name="description" content="Download Couple Room, a private watch room for two on Mac and iPad." />
+    <title>Download Couple Room</title>
+  </head>
+  <body>
+    <div class="site" id="top">
+      <header class="masthead">
+        <a class="wordmark" href="#top"><span class="room-mark" aria-hidden="true"></span>Couple Room</a>
+      </header>
+
+      <main>
+        <section class="hero" aria-labelledby="hero-title">
+          <div class="hero-copy">
+            <h1 id="hero-title">Movie night,<br />together.</h1>
+            <p>A private watch room for two. Pick a video together and keep it in sync on your own screens.</p>
+            <a class="button button-primary" href="#downloads">Get the app <span aria-hidden="true">↓</span></a>
+          </div>
+          <div class="sync-view" aria-hidden="true">
+            <div class="sync-row"><span>You</span><span>Playing</span></div>
+            <div class="playhead"><span class="progress progress-you"></span></div>
+            <div class="shared-time">00:42</div>
+            <div class="playhead"><span class="progress progress-partner"></span></div>
+            <div class="sync-row"><span>Your partner</span><span>Playing</span></div>
+          </div>
+        </section>
+
+        <section class="download-section" id="downloads" aria-labelledby="download-title">
+          <h2 id="download-title">Download Couple Room</h2>
+          <div class="platforms">
+            <article class="platform">
+              <div class="device device-mac" aria-hidden="true"></div>
+              <div class="platform-copy">
+                <h3>Mac</h3>
+                <p class="requirement">macOS 14 or later</p>
+              </div>
+              <a class="button button-primary" href="/downloads/mac" download>{notarizedMac ? 'Download Mac beta' : 'Download Mac test build'}</a>
+              <p class="download-note">{notarizedMac
+                ? 'Apple-notarized ZIP with email sign-in and a built-in sync test video.'
+                : 'Unnotarized test ZIP. The app needs its local Worker to sign in.'}</p>
+            </article>
+            <article class="platform">
+              <div class="device device-ipad" aria-hidden="true"></div>
+              <div class="platform-copy">
+                <h3>iPad</h3>
+                <p class="requirement">iPadOS 17 or later</p>
+              </div>
+              {iPadLink
+                ? <a class="button button-secondary" href={iPadLink}>Open in TestFlight</a>
+                : <span class="button button-secondary" aria-disabled="true">TestFlight invite pending</span>}
+              <p class="download-note">The iPad beta installs through Apple TestFlight.</p>
+            </article>
+          </div>
+
+          {!notarizedMac && <details class="local-setup">
+            <summary>Set up the Mac test build</summary>
+            <p>Run these commands in the Couple Room project on the Mac where you’ll use the app.</p>
+            <pre><code>{`npm ci
+cp -n .dev.vars.example .dev.vars
+npm run db:migrate:local
+npm run dev`}</code></pre>
+          </details>}
+        </section>
+      </main>
+    </div>
+  </body>
+</html>

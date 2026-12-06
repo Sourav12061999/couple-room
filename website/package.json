@@ -1,0 +1,24 @@
+{
+  "name": "couple-room-downloads",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "astro dev",
+    "build": "astro build",
+    "preview": "wrangler dev",
+    "test:cloudflare": "astro build && node --test tests/downloads.integration.mjs",
+    "upload:mac": "wrangler r2 object put couple-room-downloads/macos/couple-room-mac-test.zip --remote --file ../artifacts/couple-room-mac-test.zip --content-type application/zip",
+    "publish": "npm run build && npm run upload:mac && wrangler deploy",
+    "build:assets": "astro build && mkdir -p dist/downloads && cp ../artifacts/couple-room-mac-test.zip dist/downloads/couple-room-mac-test.zip",
+    "publish:assets": "npm run build:assets && wrangler deploy --env static-downloads",
+    "publish:mac": "PUBLIC_MAC_NOTARIZED=true astro build && mkdir -p dist/downloads && cp ../artifacts/couple-room-mac.zip dist/downloads/couple-room-mac.zip && wrangler deploy --env mac-beta",
+    "deploy": "astro build && wrangler deploy"
+  },
+  "dependencies": {
+    "astro": "7.4.14"
+  },
+  "devDependencies": {
+    "wrangler": "4.171.0"
+  }
+}

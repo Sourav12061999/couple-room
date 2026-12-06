@@ -1,0 +1,11 @@
+Couple Watch Room Sync Test
+
+This original 90-second video was generated for this project using synthetic
+color plates and a frame timecode. It is available under the Creative Commons
+CC0 1.0 Universal public domain dedication.
+
+https://creativecommons.org/publicdomain/zero/1.0/
+
+Generation command on macOS with FFmpeg (libx264 and drawtext installed)
+
+    sh tools/generate-test-media.sh

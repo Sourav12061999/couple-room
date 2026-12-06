@@ -1,0 +1,124 @@
+name: Publish Mac beta
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: couple-room-production
+  cancel-in-progress: false
+
+jobs:
+  checks:
+    if: github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch
+    uses: ./.github/workflows/checks.yml
+
+  backend:
+    needs: checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24.22.3'
+          cache: npm
+      - run: npm ci
+      - name: Migrate and deploy the app Worker
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          COUPLE_D1_DATABASE_ID: ${{ vars.COUPLE_D1_DATABASE_ID }}
+          COUPLE_TEST_MEDIA_ENABLED: 'true'
+          COUPLE_API_URL: ${{ vars.COUPLE_API_URL }}
+          EMAIL_FROM: ${{ vars.EMAIL_FROM }}
+          OTP_SECRET: ${{ secrets.OTP_SECRET }}
+          TURN_KEY_ID: ${{ secrets.TURN_KEY_ID }}
+          TURN_API_TOKEN: ${{ secrets.TURN_API_TOKEN }}
+        run: bash tools/deploy-backend.sh
+
+  mac:
+    needs: backend
+    runs-on: macos-26
+    timeout-minutes: 55
+    env:
+      COUPLE_API_URL: ${{ vars.COUPLE_API_URL }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: swift test --package-path apple
+      - name: Build the universal Mac app
+        run: |
+          brew install xcodegen
+          xcodegen generate --spec apple/project.yml
+          xcodebuild build -project apple/CoupleRoom.xcodeproj -scheme CoupleRoom-Mac \
+            -configuration Release -destination 'generic/platform=macOS' \
+            -clonedSourcePackagesDirPath "$RUNNER_TEMP/couple-packages" \
+            -derivedDataPath "$RUNNER_TEMP/couple-build" \
+            CODE_SIGNING_ALLOWED=NO "COUPLE_API_URL=$COUPLE_API_URL" \
+            'ARCHS=arm64 x86_64' ONLY_ACTIVE_ARCH=NO
+      - name: Sign, notarize, and package
+        env:
+          MAC_CERTIFICATE_BASE64: ${{ secrets.MAC_CERTIFICATE_BASE64 }}
+          MAC_CERTIFICATE_PASSWORD: ${{ secrets.MAC_CERTIFICATE_PASSWORD }}
+          APPLE_NOTARY_KEY_BASE64: ${{ secrets.APPLE_NOTARY_KEY_BASE64 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          license=$(find "$RUNNER_TEMP/couple-packages/artifacts" -path '*/LiveKitWebRTC.xcframework/LICENSE' -print -quit)
+          bash tools/package-mac-release.sh \
+            "$RUNNER_TEMP/couple-build/Build/Products/Release/CoupleRoom.app" \
+            "$license" artifacts/couple-room-mac.zip
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: couple-room-mac
+          path: artifacts/couple-room-mac.zip
+          if-no-files-found: error
+          compression-level: 0
+
+  downloads:
+    needs: mac
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: couple-room-mac
+          path: artifacts
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24.22.3'
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: '1.2.11'
+      - working-directory: website
+        run: bun install --frozen-lockfile
+      - name: Publish the Astro site and signed download
+        working-directory: website
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          PUBLIC_IPAD_TESTFLIGHT_URL: ${{ vars.PUBLIC_IPAD_TESTFLIGHT_URL }}
+        run: |
+          if (( $(wc -c < ../artifacts/couple-room-mac.zip) > 25 * 1024 * 1024 )); then
+            echo 'The Mac archive exceeds the Cloudflare Static Assets size limit.' >&2
+            exit 1
+          fi
+          npm run publish:mac
+      - name: Verify the public download matches the signed archive
+        env:
+          DOWNLOAD_SITE: https://couple-room-downloads.sourav-das120699.workers.dev
+        run: |
+          curl --fail --silent --show-error --retry 3 --max-time 30 "$DOWNLOAD_SITE/" > "$RUNNER_TEMP/couple-home.html"
+          grep -Fq 'Download Mac beta' "$RUNNER_TEMP/couple-home.html"
+          curl --fail --silent --show-error --retry 3 --max-time 120 \
+            "$DOWNLOAD_SITE/downloads/mac?release=$GITHUB_SHA" -o "$RUNNER_TEMP/couple-room-mac.zip"
+          cmp artifacts/couple-room-mac.zip "$RUNNER_TEMP/couple-room-mac.zip"

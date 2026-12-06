@@ -1,0 +1,82 @@
+name: CoupleRoom
+options:
+  bundleIdPrefix: dev.coupleroom
+  deploymentTarget:
+    macOS: '14.0'
+    iOS: '17.0'
+packages:
+  LiveKitWebRTC:
+    url: https://github.com/livekit/webrtc-xcframework.git
+    exactVersion: 144.7559.15
+settings:
+  base:
+    SWIFT_VERSION: '5.0'
+    PRODUCT_NAME: CoupleRoom
+    PRODUCT_MODULE_NAME: CoupleRoom
+    MARKETING_VERSION: 0.1.0
+    CURRENT_PROJECT_VERSION: 1
+    CODE_SIGN_STYLE: Automatic
+  configs:
+    Debug:
+      COUPLE_API_URL: 'http://localhost:8787'
+    Release:
+      COUPLE_API_URL: 'https://couple-watch-room.sourav-das120699.workers.dev'
+targetTemplates:
+  RoomClient:
+    type: application
+    sources:
+      - path: Core
+      - path: Sources
+      - path: Resources
+        buildPhase: resources
+    dependencies:
+      - package: LiveKitWebRTC
+        product: LiveKitWebRTC
+targets:
+  CoupleRoom-Mac:
+    templates: [RoomClient]
+    platform: macOS
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.coupleroom.app
+        ENABLE_HARDENED_RUNTIME: YES
+        CODE_SIGN_ENTITLEMENTS: Config/Mac.entitlements
+    info:
+      path: Config/Mac-Info.plist
+      properties:
+        CFBundleDisplayName: Couple Room
+        CoupleAPIURL: $(COUPLE_API_URL)
+        LSApplicationCategoryType: public.app-category.entertainment
+        NSMicrophoneUsageDescription: Turn on your microphone to talk to your partner in the room.
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+  CoupleRoom-iPad:
+    templates: [RoomClient]
+    platform: iOS
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.coupleroom.app
+        TARGETED_DEVICE_FAMILY: 2
+    info:
+      path: Config/iPad-Info.plist
+      properties:
+        CFBundleDisplayName: Couple Room
+        CoupleAPIURL: $(COUPLE_API_URL)
+        UILaunchScreen: {}
+        NSMicrophoneUsageDescription: Turn on your microphone to talk to your partner in the room.
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+schemes:
+  CoupleRoom-Mac:
+    build:
+      targets:
+        CoupleRoom-Mac: all
+  CoupleRoom-iPad:
+    build:
+      targets:
+        CoupleRoom-iPad: all

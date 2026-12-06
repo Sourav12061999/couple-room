@@ -1,0 +1,11 @@
+# Copy to .dev.vars for loopback development.
+OTP_SECRET=local-fixture-key-replace-before-use
+
+# Configure these as Worker secrets for a deployment. Use a verified sender.
+# EMAIL_FROM=
+# TURN_KEY_ID=
+# TURN_API_TOKEN=
+
+# The optional REST email adapter needs both values when EMAIL is absent.
+# CF_ACCOUNT_ID=
+# CF_EMAIL_TOKEN=
