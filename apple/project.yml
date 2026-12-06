@@ -16,11 +16,12 @@ settings:
     MARKETING_VERSION: 0.1.0
     CURRENT_PROJECT_VERSION: 1
     CODE_SIGN_STYLE: Automatic
+    COUPLE_HOSTED_API_URL: 'https://couple-watch-room.sourav-das120699.workers.dev'
   configs:
     Debug:
       COUPLE_API_URL: 'http://localhost:8787'
     Release:
-      COUPLE_API_URL: 'https://couple-watch-room.sourav-das120699.workers.dev'
+      COUPLE_API_URL: $(COUPLE_HOSTED_API_URL)
 targetTemplates:
   RoomClient:
     type: application
@@ -57,6 +58,9 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.coupleroom.app
         TARGETED_DEVICE_FAMILY: 2
+      configs:
+        Debug:
+          'COUPLE_API_URL[sdk=iphoneos*]': $(COUPLE_HOSTED_API_URL)
     info:
       path: Config/iPad-Info.plist
       properties:

@@ -2,7 +2,9 @@
 
 ## First release
 
-Two partners on Mac and iPad can sign in with separate email codes, pair their accounts, and watch together in a private room. One person controls discovery and can share the room’s browsing screen live. The share ends before either device starts video playback. Each person plays the same title through their own provider account. On-demand playback with Netflix, Disney+, Prime Video, and Crunchyroll is required at launch. Private text and voice let the two partners talk during a watch session. The backend and room protocol will also serve future Windows, Android, and iPhone clients. [Rave feature reference](https://rave.io/faq)
+Two partners on Mac and Android can sign in with separate email codes, pair their accounts, and watch together in a private room. One person controls discovery and can share the room’s browsing screen live. The share ends before either device starts video playback. Each person plays the same title through their own provider account. On-demand playback with Netflix, Disney+, Prime Video, and Crunchyroll is required at launch. Private text and voice let the two partners talk during a watch session. The backend and room protocol will also serve future Windows, iPad, and iPhone clients. [Rave feature reference](https://rave.io/faq)
+
+**Update, 2026-12-06.** The first release targets Mac and Android, both downloaded directly from the project site with no app store account. The Mac app stays in SwiftUI and ships signed ad hoc. The Android app is React Native with a TypeScript port of the room core. The iPad target stays in the codebase but isn't distributed until an Apple Developer account is available. Where this document says iPad below, the Android client now fills that role. [Mac and Android clients](2026-12-06-mac-android-clients-design.md)
 
 ## Client and playback approach
 

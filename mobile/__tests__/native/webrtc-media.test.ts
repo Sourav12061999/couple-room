@@ -1,0 +1,136 @@
+import { MediaStream, mediaDevices } from 'react-native-webrtc';
+import type { MediaSignal } from '../../src/core/protocol.ts';
+import { WebRtcMedia, type PeerLike } from '../../src/native/webrtc-media.ts';
+
+class FakeTrack {
+  stop = jest.fn();
+  private listeners: Record<string, (() => void)[]> = {};
+  id: string;
+  constructor(id: string) { this.id = id; }
+  addEventListener(type: string, listener: () => void) { (this.listeners[type] ??= []).push(listener); }
+  emit(type: string) { for (const listener of this.listeners[type] ?? []) listener(); }
+}
+
+class FakeStream {
+  release = jest.fn();
+  tracks: FakeTrack[];
+  constructor(tracks: FakeTrack[]) { this.tracks = tracks; }
+  getVideoTracks() { return this.tracks; }
+  getAudioTracks() { return this.tracks; }
+  toURL() { return `stream:${this.tracks.map((track) => track.id).join(',')}`; }
+}
+
+class FakeSender {
+  tracks: (FakeTrack | null)[] = [];
+  async replaceTrack(track: FakeTrack | null) { this.tracks.push(track); }
+}
+
+class FakePeer {
+  onSignal?: (signal: MediaSignal) => void;
+  onState?: (state: string) => void;
+  onRemoteTrack?: () => void;
+  videoSender = new FakeSender();
+  audioSender = new FakeSender();
+  remoteVideo: FakeTrack | null = null;
+  closed = false;
+  async start() {}
+  async receive() {}
+  close() { this.closed = true; }
+}
+
+const displayMedia = mediaDevices.getDisplayMedia as unknown as jest.Mock;
+const userMedia = mediaDevices.getUserMedia as unknown as jest.Mock;
+const streamConstructor = MediaStream as unknown as jest.Mock;
+
+async function connected() {
+  const peers: FakePeer[] = [];
+  const media = new WebRtcMedia(() => { const peer = new FakePeer(); peers.push(peer); return peer as unknown as PeerLike; });
+  await media.connect([], true);
+  peers[0].onState?.('connected');
+  return { media, peer: peers[0] };
+}
+
+beforeEach(() => {
+  displayMedia.mockReset();
+  userMedia.mockReset();
+  streamConstructor.mockReset();
+  streamConstructor.mockImplementation((tracks: FakeTrack[]) => new FakeStream(tracks));
+});
+
+test('screen capture asks for the whole default display', async () => {
+  const { media, peer } = await connected();
+  const capture = new FakeStream([new FakeTrack('screen')]);
+  displayMedia.mockResolvedValue(capture);
+  await media.startScreenShare();
+  expect(displayMedia).toHaveBeenCalledWith({ android: { createConfigForDefaultDisplay: true } });
+  expect(peer.videoSender.tracks).toEqual([capture.tracks[0]]);
+  expect(media.screenShareActive).toBe(true);
+});
+
+test('stopping a share releases the capture so its service ends', async () => {
+  const { media, peer } = await connected();
+  const capture = new FakeStream([new FakeTrack('screen')]);
+  displayMedia.mockResolvedValue(capture);
+  await media.startScreenShare();
+  await media.stopScreenShare();
+  expect(peer.videoSender.tracks.at(-1)).toBeNull();
+  expect(capture.tracks[0].stop).toHaveBeenCalled();
+  expect(capture.release).toHaveBeenCalledTimes(1);
+  expect(media.screenShareActive).toBe(false);
+});
+
+test('a capture that ends by itself is released', async () => {
+  const { media } = await connected();
+  const capture = new FakeStream([new FakeTrack('screen')]);
+  displayMedia.mockResolvedValue(capture);
+  const ended = jest.fn();
+  media.onShareEnded = ended;
+  await media.startScreenShare();
+  capture.tracks[0].emit('ended');
+  await new Promise<void>((resolve) => { setImmediate(() => resolve()); });
+  expect(capture.release).toHaveBeenCalledTimes(1);
+  expect(ended).toHaveBeenCalled();
+});
+
+test('turning the microphone off releases its stream', async () => {
+  const { media, peer } = await connected();
+  const microphone = new FakeStream([new FakeTrack('mic')]);
+  userMedia.mockResolvedValue(microphone);
+  await media.setMicrophoneEnabled(true);
+  expect(peer.audioSender.tracks).toEqual([microphone.tracks[0]]);
+  await media.setMicrophoneEnabled(false);
+  expect(microphone.tracks[0].stop).toHaveBeenCalled();
+  expect(microphone.release).toHaveBeenCalledTimes(1);
+  expect(media.microphoneEnabled).toBe(false);
+});
+
+test('disconnecting releases the microphone and a live capture', async () => {
+  const { media, peer } = await connected();
+  const microphone = new FakeStream([new FakeTrack('mic')]);
+  const capture = new FakeStream([new FakeTrack('screen')]);
+  userMedia.mockResolvedValue(microphone);
+  displayMedia.mockResolvedValue(capture);
+  await media.setMicrophoneEnabled(true);
+  await media.startScreenShare();
+  await media.disconnect();
+  expect(peer.closed).toBe(true);
+  expect(microphone.release).toHaveBeenCalledTimes(1);
+  expect(capture.release).toHaveBeenCalledTimes(1);
+});
+
+test('the remote view stream is released on detach and when the track changes', async () => {
+  const { media, peer } = await connected();
+  peer.remoteVideo = new FakeTrack('remote-1');
+  media.attachRemoteVideo();
+  const first = streamConstructor.mock.results[0].value as FakeStream;
+  expect(media.remoteStreamUrl).toBe('stream:remote-1');
+
+  peer.remoteVideo = new FakeTrack('remote-2');
+  peer.onRemoteTrack?.();
+  expect(first.release).toHaveBeenCalledWith(false);
+  const second = streamConstructor.mock.results[1].value as FakeStream;
+
+  media.detachRemoteVideo();
+  expect(second.release).toHaveBeenCalledWith(false);
+  expect(media.remoteStreamUrl).toBeNull();
+});

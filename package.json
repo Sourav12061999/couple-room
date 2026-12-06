@@ -12,7 +12,7 @@
     "build": "cf build",
     "check": "tsc --noEmit",
     "test": "bun test",
-    "test:cloudflare": "npm run build && node --test tests/cloudflare-runtime.integration.ts"
+    "test:cloudflare": "npm run build && node --test tests/cloudflare-runtime.integration.ts tests/mobile-core.integration.ts"
   },
   "devDependencies": {
     "@cloudflare/test-server": "0.1.1",

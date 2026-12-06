@@ -1,9 +1,5 @@
 ---
 import '../../styles.css';
-
-const value = import.meta.env.PUBLIC_IPAD_TESTFLIGHT_URL;
-const iPadLink = /^https:\/\/testflight\.apple\.com\/join\/[a-z0-9]+\/?$/i.test(value ?? '') ? value : undefined;
-const notarizedMac = import.meta.env.PUBLIC_MAC_NOTARIZED === 'true';
 ---
 
 <!doctype html>
@@ -12,7 +8,7 @@ const notarizedMac = import.meta.env.PUBLIC_MAC_NOTARIZED === 'true';
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="theme-color" content="#171827" />
-    <meta name="description" content="Download Couple Room, a private watch room for two on Mac and iPad." />
+    <meta name="description" content="Download Couple Room, a private watch room for two on Mac and Android." />
     <title>Download Couple Room</title>
   </head>
   <body>
@@ -46,32 +42,19 @@ const notarizedMac = import.meta.env.PUBLIC_MAC_NOTARIZED === 'true';
                 <h3>Mac</h3>
                 <p class="requirement">macOS 14 or later</p>
               </div>
-              <a class="button button-primary" href="/downloads/mac" download>{notarizedMac ? 'Download Mac beta' : 'Download Mac test build'}</a>
-              <p class="download-note">{notarizedMac
-                ? 'Apple-notarized ZIP with email sign-in and a built-in sync test video.'
-                : 'Unnotarized test ZIP. The app needs its local Worker to sign in.'}</p>
+              <a class="button button-primary" href="/downloads/mac" download>Download for Mac</a>
+              <p class="download-note">Double-click the disk image and drag Couple Room to Applications. The first time you open it, macOS blocks it because it isn’t notarized: open <strong>System Settings › Privacy &amp; Security</strong> and choose <strong>Open Anyway</strong>.</p>
             </article>
             <article class="platform">
-              <div class="device device-ipad" aria-hidden="true"></div>
+              <div class="device device-android" aria-hidden="true"></div>
               <div class="platform-copy">
-                <h3>iPad</h3>
-                <p class="requirement">iPadOS 17 or later</p>
+                <h3>Android</h3>
+                <p class="requirement">Android 7 or later on a 64-bit phone</p>
               </div>
-              {iPadLink
-                ? <a class="button button-secondary" href={iPadLink}>Open in TestFlight</a>
-                : <span class="button button-secondary" aria-disabled="true">TestFlight invite pending</span>}
-              <p class="download-note">The iPad beta installs through Apple TestFlight.</p>
+              <a class="button button-primary" href="/downloads/android" download>Download for Android</a>
+              <p class="download-note">Open the downloaded APK. If Android asks, allow your browser to <strong>install unknown apps</strong>, then tap <strong>Install</strong>.</p>
             </article>
           </div>
-
-          {!notarizedMac && <details class="local-setup">
-            <summary>Set up the Mac test build</summary>
-            <p>Run these commands in the Couple Room project on the Mac where you’ll use the app.</p>
-            <pre><code>{`npm ci
-cp -n .dev.vars.example .dev.vars
-npm run db:migrate:local
-npm run dev`}</code></pre>
-          </details>}
         </section>
       </main>
     </div>

@@ -1,99 +1,116 @@
 import assert from 'node:assert/strict';
-import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createTestHarness } from 'wrangler';
 
-test('Cloudflare serves the Astro page and streams the complete archive from R2', async () => {
+const origin = 'http://localhost';
+const directory = new URL('../dist/downloads/', import.meta.url);
+const builds = [
+  {
+    route: '/downloads/mac',
+    file: 'couple-room-mac.dmg',
+    filename: 'Couple-Room.dmg',
+    type: 'application/x-apple-diskimage',
+    body: Buffer.from('Mac disk image test fixture'),
+  },
+  {
+    route: '/downloads/android',
+    file: 'couple-room-android.apk',
+    filename: 'Couple-Room.apk',
+    type: 'application/vnd.android.package-archive',
+    body: Buffer.from('Android APK test fixture'),
+  },
+];
+
+async function withSite(run) {
   const runtime = createTestHarness({
     workers: [{ configPath: fileURLToPath(new URL('../wrangler.jsonc', import.meta.url)) }],
   });
   try {
     await runtime.listen();
-    const origin = 'http://localhost';
+    await run(runtime);
+  } finally {
+    await runtime.close();
+  }
+}
+
+async function stage() {
+  await mkdir(directory, { recursive: true });
+  for (const build of builds) await writeFile(new URL(build.file, directory), build.body);
+}
+
+async function unstage() {
+  for (const build of builds) await rm(new URL(build.file, directory), { force: true });
+}
+
+test('Cloudflare serves the Astro page with Mac and Android downloads', async () => {
+  await withSite(async (runtime) => {
     const page = await runtime.fetch(origin);
     assert.equal(page.status, 200);
     const html = await page.text();
     assert.match(html, /Movie night,/);
     assert.match(html, /href="\/downloads\/mac"/);
+    assert.match(html, /Download for Mac/);
+    assert.match(html, /Open Anyway/);
+    assert.match(html, /drag Couple Room to Applications/i);
+    assert.doesNotMatch(html, /unzip|\.zip/i);
+    assert.match(html, /href="\/downloads\/android"/);
+    assert.match(html, /Download for Android/);
+    assert.match(html, /Android 7 or later/);
+    assert.doesNotMatch(html, /iPad|TestFlight/i);
     const href = html.match(/href="(\/[^"\s]+\.css)"/)?.[1];
     assert.ok(href);
     const css = await runtime.fetch(`${origin}${href}`);
     assert.equal(css.status, 200);
     assert.match(css.headers.get('content-type') ?? '', /text\/css/);
+  });
+});
 
-    const path = `${origin}/downloads/mac`;
-    const missing = await runtime.fetch(path);
-    assert.equal(missing.status, 404);
-    const archive = await readFile(new URL('../../artifacts/couple-room-mac-test.zip', import.meta.url)).catch((error) => {
-      if (error.code === 'ENOENT') return Buffer.from('R2 archive test fixture');
-      throw error;
+test('each download route serves its staged file as an attachment', async () => {
+  await unstage();
+  await stage();
+  try {
+    await withSite(async (runtime) => {
+      for (const build of builds) {
+        const download = await runtime.fetch(`${origin}${build.route}?release=test`);
+        assert.equal(download.status, 200, build.route);
+        assert.equal(download.headers.get('content-type'), build.type);
+        assert.equal(download.headers.get('content-disposition'), `attachment; filename="${build.filename}"`);
+        assert.equal(download.headers.get('cache-control'), 'public, max-age=300');
+        assert.deepEqual(Buffer.from(await download.arrayBuffer()), build.body);
+
+        const metadata = await runtime.fetch(`${origin}${build.route}`, { method: 'HEAD' });
+        assert.equal(metadata.status, 200, `HEAD ${build.route}`);
+        assert.equal(metadata.headers.get('content-type'), build.type);
+        assert.equal(metadata.headers.get('content-disposition'), download.headers.get('content-disposition'));
+        assert.equal(await metadata.text(), '');
+
+        const direct = await runtime.fetch(`${origin}/downloads/${build.file}`);
+        assert.equal(direct.status, 404, `direct ${build.file}`);
+      }
     });
-    const env = await runtime.getWorker('couple-room-downloads').getEnv();
-    await env.RELEASES.put('macos/couple-room-mac-test.zip', archive);
-
-    const download = await runtime.fetch(path);
-    assert.equal(download.status, 200);
-    assert.equal(download.headers.get('content-type'), 'application/zip');
-    assert.equal(download.headers.get('content-disposition'), 'attachment; filename="Couple-Room-Mac-test.zip"');
-    assert.deepEqual(Buffer.from(await download.arrayBuffer()), archive);
-    const metadata = await runtime.fetch(path, { method: 'HEAD' });
-    assert.equal(metadata.status, 200);
-    assert.equal(metadata.headers.get('content-length'), String(archive.byteLength));
-    assert.equal(await metadata.text(), '');
-    const denied = await runtime.fetch(`${origin}/downloads/macos/couple-room-mac-test.zip`);
-    assert.equal(denied.status, 404);
   } finally {
-    await runtime.close();
+    await unstage();
   }
 });
 
-test('the static environment serves the staged archive at the same download URL', async () => {
-  const directory = new URL('../dist/downloads/', import.meta.url);
-  const stagedFile = new URL('couple-room-mac-test.zip', directory);
-  const archive = Buffer.from('Static archive test fixture');
-  await mkdir(directory, { recursive: true });
-  await writeFile(stagedFile, archive, { flag: 'wx' });
-  const runtime = createTestHarness({
-    workers: [{ configPath: fileURLToPath(new URL('../wrangler.jsonc', import.meta.url)), env: 'static-downloads' }],
+test('other download paths, missing files and other methods are refused', async () => {
+  await unstage();
+  await withSite(async (runtime) => {
+    const missingMac = await runtime.fetch(`${origin}/downloads/mac`);
+    assert.equal(missingMac.status, 404);
+    assert.equal(await missingMac.text(), 'The Mac download is temporarily unavailable.');
+    const missingAndroid = await runtime.fetch(`${origin}/downloads/android`);
+    assert.equal(missingAndroid.status, 404);
+    assert.equal(await missingAndroid.text(), 'The Android download is temporarily unavailable.');
+    for (const path of ['/downloads/ipad', '/downloads/', '/downloads/mac/extra', '/downloads/constructor']) {
+      const response = await runtime.fetch(`${origin}${path}`);
+      assert.equal(response.status, 404, path);
+      await response.arrayBuffer();
+    }
+    const post = await runtime.fetch(`${origin}/downloads/android`, { method: 'POST' });
+    assert.equal(post.status, 405);
+    assert.equal(post.headers.get('allow'), 'GET, HEAD');
   });
-  try {
-    await runtime.listen();
-    const download = await runtime.fetch('http://localhost/downloads/mac');
-    assert.equal(download.status, 200);
-    assert.equal(download.headers.get('content-disposition'), 'attachment; filename="Couple-Room-Mac-test.zip"');
-    assert.deepEqual(Buffer.from(await download.arrayBuffer()), archive);
-    const metadata = await runtime.fetch('http://localhost/downloads/mac', { method: 'HEAD' });
-    assert.equal(metadata.status, 200);
-    assert.equal(metadata.headers.get('content-disposition'), download.headers.get('content-disposition'));
-    assert.equal(await metadata.text(), '');
-  } finally {
-    await runtime.close();
-    await unlink(stagedFile);
-  }
-});
-
-test('the signed Mac beta uses its own archive and keeps the public download URL', async () => {
-  const directory = new URL('../dist/downloads/', import.meta.url);
-  const stagedFile = new URL('couple-room-mac.zip', directory);
-  const archive = Buffer.from('Mac release archive test fixture');
-  await mkdir(directory, { recursive: true });
-  await writeFile(stagedFile, archive, { flag: 'wx' });
-  const runtime = createTestHarness({
-    workers: [{ configPath: fileURLToPath(new URL('../wrangler.jsonc', import.meta.url)), env: 'mac-beta' }],
-  });
-  try {
-    await runtime.listen();
-    const download = await runtime.fetch('http://localhost/downloads/mac');
-    assert.equal(download.status, 200);
-    assert.equal(download.headers.get('content-disposition'), 'attachment; filename="Couple-Room-Mac.zip"');
-    assert.deepEqual(Buffer.from(await download.arrayBuffer()), archive);
-    const metadata = await runtime.fetch('http://localhost/downloads/mac', { method: 'HEAD' });
-    assert.equal(metadata.status, 200);
-    assert.equal(metadata.headers.get('content-disposition'), download.headers.get('content-disposition'));
-    assert.equal(await metadata.text(), '');
-  } finally {
-    await runtime.close();
-    await unlink(stagedFile);
-  }
 });

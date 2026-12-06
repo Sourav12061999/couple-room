@@ -1,10 +1,10 @@
-name: Publish Mac beta
+name: Publish apps
 
 on:
   workflow_dispatch:
     inputs:
       publish:
-        description: Sign the Mac beta and deploy to Cloudflare
+        description: Package the apps and deploy to Cloudflare
         type: boolean
         default: true
 
@@ -23,29 +23,12 @@ jobs:
   backend:
     if: inputs.publish
     needs: mac
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
-        with:
-          node-version: '24.22.3'
-          cache: npm
-      - run: npm ci
-      - name: Migrate and deploy the app Worker
-        env:
-          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          COUPLE_D1_DATABASE_ID: ${{ vars.COUPLE_D1_DATABASE_ID }}
-          COUPLE_TEST_MEDIA_ENABLED: 'true'
-          COUPLE_API_URL: ${{ vars.COUPLE_API_URL }}
-          EMAIL_FROM: ${{ vars.EMAIL_FROM }}
-          OTP_SECRET: ${{ secrets.OTP_SECRET }}
-          TURN_KEY_ID: ${{ secrets.TURN_KEY_ID }}
-          TURN_API_TOKEN: ${{ secrets.TURN_API_TOKEN }}
-        run: bash tools/deploy-backend.sh
+    uses: ./.github/workflows/backend.yml
+    secrets:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      OTP_SECRET: ${{ secrets.OTP_SECRET }}
+      TURN_KEY_ID: ${{ secrets.TURN_KEY_ID }}
+      TURN_API_TOKEN: ${{ secrets.TURN_API_TOKEN }}
 
   mac:
     needs: checks
@@ -71,29 +54,58 @@ jobs:
           app="$RUNNER_TEMP/couple-build/Build/Products/Release/CoupleRoom.app"
           [[ $(/usr/libexec/PlistBuddy -c 'Print :CoupleAPIURL' "$app/Contents/Info.plist") == "$COUPLE_API_URL" ]]
           xcrun lipo "$app/Contents/MacOS/CoupleRoom" -verify_arch arm64 x86_64
-      - name: Sign, notarize, and package
+      - name: Sign ad hoc and package
         if: inputs.publish
-        env:
-          MAC_CERTIFICATE_BASE64: ${{ secrets.MAC_CERTIFICATE_BASE64 }}
-          MAC_CERTIFICATE_PASSWORD: ${{ secrets.MAC_CERTIFICATE_PASSWORD }}
-          APPLE_NOTARY_KEY_BASE64: ${{ secrets.APPLE_NOTARY_KEY_BASE64 }}
-          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
-          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
         run: |
           license=$(find "$RUNNER_TEMP/couple-packages/artifacts" -path '*/LiveKitWebRTC.xcframework/LICENSE' -print -quit)
           bash tools/package-mac-release.sh \
             "$RUNNER_TEMP/couple-build/Build/Products/Release/CoupleRoom.app" \
-            "$license" artifacts/couple-room-mac.zip
+            "$license" artifacts/couple-room-mac.dmg
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         if: inputs.publish
         with:
           name: couple-room-mac
-          path: artifacts/couple-room-mac.zip
+          path: artifacts/couple-room-mac.dmg
+          if-no-files-found: error
+          compression-level: 0
+
+  android:
+    needs: checks
+    if: inputs.publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24.22.3'
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+      - working-directory: mobile
+        run: npm ci
+      - name: Sign and package the APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          COUPLE_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          COUPLE_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          COUPLE_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          export COUPLE_KEYSTORE_FILE="$RUNNER_TEMP/android-release.jks"
+          trap 'rm -f "$COUPLE_KEYSTORE_FILE"' EXIT
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$COUPLE_KEYSTORE_FILE"
+          bash tools/package-android-release.sh artifacts/couple-room-android.apk
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: couple-room-android
+          path: artifacts/couple-room-android.apk
           if-no-files-found: error
           compression-level: 0
 
   downloads:
-    needs: backend
+    needs: [backend, android]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -104,6 +116,10 @@ jobs:
         with:
           name: couple-room-mac
           path: artifacts
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: couple-room-android
+          path: artifacts
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '24.22.3'
@@ -112,24 +128,29 @@ jobs:
           bun-version: '1.2.11'
       - working-directory: website
         run: bun install --frozen-lockfile
-      - name: Publish the Astro site and signed download
+      - name: Publish the Astro site and both downloads
         working-directory: website
         env:
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          PUBLIC_IPAD_TESTFLIGHT_URL: ${{ vars.PUBLIC_IPAD_TESTFLIGHT_URL }}
         run: |
-          if (( $(wc -c < ../artifacts/couple-room-mac.zip) > 25 * 1024 * 1024 )); then
-            echo 'The Mac archive exceeds the Cloudflare Static Assets size limit.' >&2
-            exit 1
-          fi
-          npm run publish:mac
-      - name: Verify the public download matches the signed archive
+          for file in ../artifacts/couple-room-mac.dmg ../artifacts/couple-room-android.apk; do
+            if (( $(wc -c < "$file") > 25 * 1024 * 1024 )); then
+              echo "$file exceeds the Cloudflare Static Assets size limit." >&2
+              exit 1
+            fi
+          done
+          npm run publish
+      - name: Verify the public downloads match the packaged apps
         env:
-          DOWNLOAD_SITE: https://couple-room-downloads.sourav-das120699.workers.dev
+          DOWNLOAD_SITE: https://coupling.arcaneai.org
         run: |
           curl --fail --silent --show-error --retry 3 --max-time 30 "$DOWNLOAD_SITE/" > "$RUNNER_TEMP/couple-home.html"
-          grep -Fq 'Download Mac beta' "$RUNNER_TEMP/couple-home.html"
+          grep -Fq 'Download for Mac' "$RUNNER_TEMP/couple-home.html"
+          grep -Fq 'Download for Android' "$RUNNER_TEMP/couple-home.html"
           curl --fail --silent --show-error --retry 3 --max-time 120 \
-            "$DOWNLOAD_SITE/downloads/mac?release=$GITHUB_SHA" -o "$RUNNER_TEMP/couple-room-mac.zip"
-          cmp artifacts/couple-room-mac.zip "$RUNNER_TEMP/couple-room-mac.zip"
+            "$DOWNLOAD_SITE/downloads/mac?release=$GITHUB_SHA" -o "$RUNNER_TEMP/couple-room-mac.dmg"
+          cmp artifacts/couple-room-mac.dmg "$RUNNER_TEMP/couple-room-mac.dmg"
+          curl --fail --silent --show-error --retry 3 --max-time 120 \
+            "$DOWNLOAD_SITE/downloads/android?release=$GITHUB_SHA" -o "$RUNNER_TEMP/couple-room-android.apk"
+          cmp artifacts/couple-room-android.apk "$RUNNER_TEMP/couple-room-android.apk"

@@ -187,7 +187,7 @@ h2 {
 }
 
 .device-mac { width: 2.2rem; height: 1.5rem; margin-bottom: .25rem; border-radius: .25rem; }
-.device-ipad { width: 1.42rem; height: 1.9rem; border-radius: .3rem; }
+.device-android { width: 1.12rem; height: 1.95rem; border-radius: .34rem; }
 
 .device-mac::after {
   position: absolute;
@@ -197,6 +197,18 @@ h2 {
   height: .36rem;
   border-bottom: 1.5px solid var(--lilac);
   border-radius: .2rem;
+  content: '';
+}
+
+.device-android::after {
+  position: absolute;
+  top: .16rem;
+  left: 50%;
+  width: .32rem;
+  height: 1.5px;
+  border-radius: 1px;
+  background: var(--lilac);
+  transform: translateX(-50%);
   content: '';
 }
 
@@ -221,14 +233,10 @@ h3 { font-size: 1.42rem; font-weight: 620; }
 
 .button-primary { background: var(--lilac); color: var(--ink); }
 .button-secondary { border-color: var(--lilac); color: var(--lilac); }
-.button[aria-disabled='true'] { border-color: var(--outline); background: var(--ink); color: var(--lavender); }
 .button[href]:hover { background: var(--cream); color: var(--ink); }
-:is(a, summary):focus-visible { outline: 2px solid var(--amber); outline-offset: 4px; }
+a:focus-visible { outline: 2px solid var(--amber); outline-offset: 4px; }
 
-.local-setup { margin-top: 1.15rem; color: var(--lavender); }
-.local-setup summary { width: fit-content; color: var(--cream); cursor: pointer; }
-.local-setup p { max-width: 65ch; }
-.local-setup pre { overflow-x: auto; padding: 1rem; border: 1px solid var(--outline); border-radius: .65rem; background: var(--slate); }
+.download-note strong { color: var(--cream); font-weight: 650; }
 
 @media (max-width: 52rem) {
   .hero { grid-template-columns: 1fr; }

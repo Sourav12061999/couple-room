@@ -1,0 +1,3 @@
+# Bun runs the Worker unit tests only. mobile/ has its own Jest suite.
+[test]
+root = "./tests"
