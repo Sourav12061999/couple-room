@@ -4,9 +4,15 @@ import Observation
 @MainActor @Observable
 final class RoomModel {
     let me: RoomUser
-    let partner: RoomUser
+    /// Nil in a room of your own, before your partner accepts an invitation.
+    let partner: RoomUser?
+    let pairId: String?
     let media = RoomMedia()
-    let playback = RoomPlayback()
+    /// This person's in-app browser. Its video is the one `playback` drives.
+    let browser: ProviderBrowser
+    let playback: RoomPlayback
+    let platform = ProviderBrowser.devicePlatform
+    let providers = ProviderCatalog.bundled
     private(set) var snapshot: RoomSnapshot?
     private(set) var catalog: Catalog?
     private(set) var connected = false
@@ -14,10 +20,16 @@ final class RoomModel {
     private(set) var mediaNeedsReconnect = false
     var microphone: Bool { media.microphoneEnabled }
     var error: String?
+    /// Called when a room of your own closes because you paired; the app
+    /// opens the shared room instead.
+    var onPaired: (() -> Void)?
+    /// Called when the pair ended (from either side): the app opens a room
+    /// of your own.
+    var onEnded: (() -> Void)?
 
     private let api: WatchAPI
     private let token: String
-    private let pairId: String
+    @ObservationIgnored private var titleBrowser: TitleBrowser?
     private let deviceId: String
     private let instanceId = UUID().uuidString
     private var clock = RoomClock()
@@ -40,14 +52,46 @@ final class RoomModel {
     private var stoppedShare: Int?
     private var unconfirmedShare: Int?
     private var leaving = false
+    private var helloSocket: URLSessionWebSocketTask?
+    /// The chooser turned the share off (or it failed) while browsing this
+    /// service: don't start it again until they move on.
+    private var shareDeclined: String?
+    private var localHidden = false
+    private var sentHidden: String?
+    /// The private sign-in sheet is open over the room.
+    private var privateBrowsing = false
 
-    init(api: WatchAPI, token: String, pairId: String, me: RoomUser, partner: RoomUser, deviceId: String) {
+    init(api: WatchAPI, token: String, pairId: String?, me: RoomUser, partner: RoomUser?, deviceId: String) {
         self.api = api
         self.token = token
         self.pairId = pairId
         self.me = me
         self.partner = partner
         self.deviceId = deviceId
+        browser = ProviderBrowser(apiBase: api.base.absoluteString)
+        playback = RoomPlayback(video: browser)
+        // Pressing play on a title is the choice.
+        browser.onStarted = { [weak self] started in
+            guard let self, let room = snapshot, isLead, room.phase == "browsing", browser.providerId == room.provider else { return }
+            choose(started)
+        }
+        // The service's own controls work for both of you.
+        browser.onUserAction = { [weak self] action in
+            guard let self, let room = snapshot, room.phase == "playback", room.item != nil else { return }
+            switch action.op {
+            case .seek: seek(action.positionMs)
+            case .play: command("play")
+            case .pause: command("pause")
+            }
+        }
+        browser.onSignin = { [weak self] _ in self?.syncShareHidden() }
+        // The service went on to another title while you watch (the next
+        // episode): you both go on to it.
+        browser.onMovedOn = { [weak self] url, title in
+            guard let self, let room = snapshot, room.phase == "playback", let item = room.item,
+                  browser.providerId == item.provider else { return }
+            send(RoomCommand(type: "select", revision: room.revision, positionMs: 0, url: url, title: title))
+        }
         playback.onReport = { [weak self] in self?.send($0) }
         media.onSignal = { [weak self] signal in
             guard let self, let generation = signalGeneration, generation == snapshot?.mediaGeneration else { return }
@@ -63,20 +107,92 @@ final class RoomModel {
     }
 
     var isLead: Bool { snapshot?.leaderId == me.id }
-    var partnerOnline: Bool { snapshot?.players[partner.id]?.online == true }
+    var solo: Bool { partner == nil }
+    var partnerOnline: Bool {
+        guard let partner else { return false }
+        return snapshot?.players[partner.id]?.online == true
+    }
+
+    /// The film is held because your partner dropped out mid-film. Pressing
+    /// play keeps watching without them; they rejoin at the same moment.
+    var waitingForPartner: Bool {
+        guard let snapshot, let partner, !partnerOnline, snapshot.phase == "playback" else { return false }
+        return snapshot.timeline.intent && !snapshot.timeline.playing && (snapshot.awaiting ?? []).contains(partner.id)
+    }
+
+    /// The room server, for the sample's pages.
+    var apiBase: String { api.base.absoluteString }
+
+    /// The service being browsed or watched.
+    var service: ProviderConfig? { providers.provider(snapshot?.provider) }
+    var serviceName: String { service?.name ?? "the service" }
+
+    /// The member choosing what to watch, while browsing.
+    var chooser: RoomUser? {
+        guard let snapshot else { return nil }
+        return snapshot.members.first { $0.id == snapshot.leaderId }
+    }
+
+    /// Your partner's device, as the lobby's cards see it.
+    var partnerDevice: PartnerDevice? {
+        guard let partner else { return nil }
+        return PartnerDevice(firstName: partner.firstName, online: partnerOnline, device: snapshot?.devices?[partner.id])
+    }
+
+    /// The lobby's cards: the services the server offers.
+    var lobbyServices: [ProviderConfig] { providers.lobbyServices(catalog?.providers.map(\.id)) }
+
+    func availability(_ provider: ProviderConfig) -> Availability {
+        provider.availability(on: platform, partner: partnerDevice)
+    }
+
+    /// Mirrors RoomSession.status in mobile/src/core/room-session.ts.
     var status: String {
         if !connected { return "Connecting to your room" }
-        guard let snapshot else { return "Waiting for your room" }
-        if !partnerOnline { return "Waiting for \(partner.name)" }
+        guard let snapshot else { return "Opening your room" }
+        let together = partnerOnline
         if snapshot.phase == "closingShare" { return "Stopping screen share" }
-        if snapshot.phase == "browsing" { return isLead ? "You’re browsing" : "\(partner.name) is browsing" }
-        if let blocked = snapshot.members.first(where: { snapshot.players[$0.id]?.status == "blocked" }),
-           let state = snapshot.players[blocked.id] {
-            return "\(blocked.id == me.id ? "You" : blocked.name) · \(state.description)"
+        if snapshot.phase == "lobby" {
+            if let partner, !together { return "\(partner.name) isn’t here yet" }
+            return "Pick a service to start"
         }
-        if snapshot.timeline.playing && clock.serverTime(at: uptime) < snapshot.timeline.anchorMs { return "Starting together" }
-        if snapshot.timeline.playing { return "Watching together" }
-        if snapshot.timeline.intent { return "Waiting for both players" }
+        if snapshot.phase == "browsing" {
+            if isLead { return "You’re choosing on \(serviceName)" }
+            let name = chooser?.name ?? partner?.name ?? "Your partner"
+            return snapshot.share.hidden ? "\(name) is signing in" : "\(name) is choosing on \(serviceName)"
+        }
+        // A device that can't play the service doesn't hold the film.
+        let cantWatch = { (id: String) in snapshot.players[id]?.status == "blocked" && snapshot.players[id]?.reason == "unavailable" }
+        let provider = providers.provider(snapshot.item?.provider ?? snapshot.provider)
+        if cantWatch(me.id) {
+            let why = provider?.macOnly == true ? "\(serviceName) plays on Mac for now" : "\(serviceName) can’t play on this device yet"
+            if together, let partner { return "\(why). \(partner.name) is watching." }
+            return "\(why)."
+        }
+        if let waiting = snapshot.members.first(where: {
+            if cantWatch($0.id) { return false }
+            guard let player = snapshot.players[$0.id], player.online else { return false }
+            return player.status == "blocked" || (player.status == "buffering" && player.reason == "ad")
+        }), let state = snapshot.players[waiting.id] {
+            let mine = waiting.id == me.id
+            if state.reason == "signin" { return mine ? "Sign in to keep watching" : "\(waiting.name) is signing in" }
+            if state.reason == "ad" { return mine ? "Your ad is playing" : "\(waiting.name) is watching an ad" }
+            return "\(mine ? "You" : waiting.name): \(state.description)"
+        }
+        if snapshot.timeline.playing && clock.serverTime(at: uptime) < snapshot.timeline.anchorMs { return together ? "Starting together" : "Starting" }
+        if snapshot.timeline.playing {
+            if let partner, together, cantWatch(partner.id) {
+                let platform = snapshot.devices?[partner.id]?.platform
+                let device = platform == "android" ? "phone" : platform == "ios" ? "iPad" : "device"
+                return "Watching. \(partner.name) can’t play \(serviceName) on their \(device)"
+            }
+            if together { return "Watching together" }
+            return partner.map { "Watching. \($0.name) can join any time" } ?? "Watching"
+        }
+        if snapshot.timeline.intent {
+            if waitingForPartner, let partner { return "\(partner.name) lost connection" }
+            return together ? "Getting you both ready" : "Getting ready"
+        }
         return "Paused"
     }
 
@@ -146,10 +262,19 @@ final class RoomModel {
                 ws.cancel(with: .goingAway, reason: nil)
                 disconnectRoom()
                 if wasConnected { self.error = "Connection interrupted. Playback will wait for both of you." }
-                if await refreshAccess() == false {
+                switch await refreshAccess() {
+                case .paired:
+                    self.error = nil
+                    connection = nil
+                    onPaired?()
+                    return
+                case .ended:
                     self.error = "Room access ended. Go back and check your partner connection."
                     connection = nil
+                    onEnded?()
                     return
+                case .allowed:
+                    break
                 }
                 failures += 1
                 if failures >= 4 {
@@ -162,14 +287,17 @@ final class RoomModel {
         }
     }
 
-    private func refreshAccess() async -> Bool {
+    private enum Access { case allowed, paired, ended }
+
+    private func refreshAccess() async -> Access {
         do {
             let account: Account = try await api.request("v1/account", token: token)
-            return account.pairId == pairId
+            if account.pairId == pairId { return .allowed }
+            return pairId == nil ? .paired : .ended
         } catch let error as URLError {
-            return error.code != .userAuthenticationRequired
+            return error.code == .userAuthenticationRequired ? .ended : .allowed
         } catch {
-            return true
+            return .allowed
         }
     }
 
@@ -200,17 +328,22 @@ final class RoomModel {
             if let previous = snapshot, previous.mediaGeneration != room.mediaGeneration { disconnectMedia() }
             snapshot = room
             ownsShare = event.ownsShare == true
+            sayHello()
+            if room.phase == "lobby" { shareDeclined = nil }
+            syncBrowser(room)
             if ownsShare && !room.share.acknowledged.contains(me.id) {
                 waitingForShareReply = false
                 unconfirmedShare = room.share.id
                 if leaving && room.share.status != "stopping" { stopSharing() }
             }
             else if room.share.status == "off" || room.share.acknowledged.contains(me.id) { unconfirmedShare = nil }
-            playback.apply(room, api: api, serverNow: clock.serverTime(at: uptime))
+            playback.apply(room, serverNow: clock.serverTime(at: uptime))
             if catalog == nil { Task { await refreshCatalog() } }
             if partnerOnline { ensureMedia() }
             else if mediaPrepared || mediaConnection != nil { disconnectMedia() }
             updateSharing(room.share)
+            autoShare(room)
+            syncShareHidden()
         case "pong":
             guard let sent = event.at, let serverTime = event.serverTime else { return }
             lastPong = uptime
@@ -222,9 +355,65 @@ final class RoomModel {
             if mediaPrepared { Task { await flushSignals() } }
         case "error":
             error = event.error
+            if waitingForShareReply { shareDeclined = shareKey }
             if snapshot?.share.status != "starting" { requestedShare = false; waitingForShareReply = false }
         default: break
         }
+    }
+
+    private func sayHello() {
+        guard let socket, helloSocket !== socket else { return }
+        helloSocket = socket
+        send(RoomCommand(type: "hello", platform: platform, providers: providers.servicesFor(platform).map(\.id)))
+    }
+
+    /// The chooser's browser shows the service while choosing; everyone's
+    /// shows the title while watching. The partner watches the share instead
+    /// of browsing, and the lobby has no browser.
+    private func syncBrowser(_ room: RoomSnapshot) {
+        if room.phase == "browsing" && isLead {
+            guard let provider = providers.provider(room.provider) else { return }
+            if browser.providerId != provider.id {
+                browser.open(provider, url: provider.homeURL(apiBase: api.base.absoluteString, platform: platform), mode: .browse)
+            }
+        } else if room.phase == "playback", let item = room.item {
+            // A service this device can't play isn't opened: the room says why.
+            if let provider = providers.provider(item.provider), browser.canPlay(provider.id) {
+                if browser.providerId != provider.id { browser.open(provider, url: item.url, mode: .watch) }
+            } else {
+                browser.close()
+            }
+        } else if room.phase == "lobby" || room.phase == "browsing" {
+            browser.close()
+        }
+    }
+
+    private var shareKey: String? {
+        guard let snapshot, snapshot.phase != "lobby" else { return nil }
+        return "\(snapshot.leaderId)|\(snapshot.provider ?? "")"
+    }
+
+    /// Your partner sees what you're choosing as soon as you start browsing.
+    private func autoShare(_ room: RoomSnapshot) {
+        guard isLead, room.phase == "browsing", partnerOnline, room.share.status == "off" else { return }
+        guard !waitingForShareReply, captureStart == nil, captureStop == nil, !leaving else { return }
+        if let declined = shareDeclined, declined == shareKey { return }
+        startSharing()
+    }
+
+    /// Sign-in pages stay private: the share goes blank until they're done.
+    private func syncShareHidden() {
+        let room = snapshot
+        let hidden = (browser.signin || privateBrowsing) && room?.phase == "browsing" && isLead
+        if hidden != localHidden {
+            localHidden = hidden
+            media.setScreenShareHidden(hidden)
+        }
+        guard let room, ownsShare, room.share.status == "starting" || room.share.status == "live" else { return }
+        let key = "\(room.share.id):\(hidden)"
+        guard room.share.hidden != hidden, sentHidden != key else { return }
+        sentHidden = key
+        send(RoomCommand(type: "shareHidden", shareId: room.share.id, hidden: hidden))
     }
 
     private func disconnectRoom() {
@@ -269,7 +458,7 @@ final class RoomModel {
     }
 
     private func ensureMedia() {
-        guard mediaConnection == nil, !mediaPrepared, partnerOnline else { return }
+        guard mediaConnection == nil, !mediaPrepared, let partner, partnerOnline else { return }
         let epoch = mediaEpoch
         mediaConnection = Task { [weak self] in
             guard let self else { return }
@@ -374,6 +563,7 @@ final class RoomModel {
 
     func stopSharing() {
         guard let share = snapshot?.share else { return }
+        shareDeclined = shareKey
         if share.status == "stopping" { finishSharing(share) }
         else { send(RoomCommand(type: "shareStop", shareId: share.id)) }
     }
@@ -383,9 +573,49 @@ final class RoomModel {
         send(RoomCommand(type: type, revision: revision))
     }
 
-    func choose(_ item: CatalogItem) {
+    /// Opens a service from the lobby, making you the chooser.
+    func openService(_ provider: String) {
         guard let revision = snapshot?.revision else { return }
-        send(RoomCommand(type: "select", revision: revision, itemId: item.id))
+        error = nil
+        send(RoomCommand(type: "open", revision: revision, activity: "watch", provider: provider))
+    }
+
+    /// Picks a title from the cards: opens its service and starts it for both
+    /// of you, from the lobby.
+    func chooseTitle(provider: String, url: String, title: String) {
+        error = nil
+        send(RoomCommand(type: "choose", positionMs: 0, provider: provider, url: url, title: title))
+    }
+
+    /// The cards screen's titles, made on first use.
+    var titles: TitleBrowser {
+        if let titleBrowser { return titleBrowser }
+        let made = TitleBrowser(api: api, token: token)
+        titleBrowser = made
+        return made
+    }
+
+    /// Chooses the title the chooser started, from where their player was.
+    func choose(_ started: StartedTitle) {
+        guard let revision = snapshot?.revision else { return }
+        send(RoomCommand(type: "select", revision: revision, positionMs: Int(max(0, started.positionMs).rounded()),
+                         url: started.url, title: started.title))
+    }
+
+    /// The private sign-in sheet is open: it's never shared, so a share that
+    /// starts or runs meanwhile is hidden.
+    func setPrivateBrowsing(_ open: Bool) {
+        guard privateBrowsing != open else { return }
+        privateBrowsing = open
+        syncShareHidden()
+    }
+
+    func backToServices() {
+        command("return")
+    }
+
+    func letPartnerChoose() {
+        command("pass")
     }
 
     func seek(_ position: Double) {

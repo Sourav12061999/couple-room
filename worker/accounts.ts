@@ -21,7 +21,10 @@ interface Pair {
   members: [User, User];
 }
 
-type RevokeRoom = (pairId: string, options: { userId?: string; sessionId?: string }) => Promise<void>;
+// Closes access to a room: one session (sign-out), the whole room (unpair or
+// account deletion), or, with reason "paired", a room of your own that you
+// leave for the room you now share with your partner.
+type RevokeRoom = (roomId: string, options: { userId?: string; sessionId?: string; reason?: "paired" }) => Promise<void>;
 
 const MINUTE = 60_000;
 const DAY = 24 * 60 * MINUTE;
@@ -29,7 +32,10 @@ const CODE_LIFETIME = 10 * MINUTE;
 const RESEND_WINDOW = 60 * MINUTE;
 const SEND_LIMIT = 5;
 const ATTEMPT_LIMIT = 5;
-const SESSION_LIFETIME = 30 * DAY;
+// A session lasts this long from its last use, not from sign-in: using the app
+// extends it, at most once a day, so only someone away for months signs in again.
+const SESSION_LIFETIME = 90 * DAY;
+const SESSION_RENEW_AFTER = DAY;
 const INVITATION_LIFETIME = 7 * DAY;
 const INVITATION_LIMIT = 16;
 const MAX_BODY_BYTES = 4096;
@@ -198,7 +204,10 @@ async function requestCode(request: Request, env: AccountEnv): Promise<Response>
   try {
     await sendCode(env, email, code);
     return json({ sent: true });
-  } catch {
+  } catch (cause) {
+    // Log only the provider's error code and message, never the address or the sign-in code.
+    const { code: errorCode, message } = cause as { code?: string; message?: string };
+    console.error("email_send_failed", errorCode, message);
     await env.DB.prepare("UPDATE login_challenges SET code_digest = NULL WHERE email = ? AND nonce = ?")
       .bind(email, nonce).run();
     return error(503, "email_unavailable", "Email delivery is temporarily unavailable.");
@@ -262,11 +271,21 @@ export async function getSession(request: Request, env: AccountEnv): Promise<Ses
   const token = auth?.match(/^Bearer ([a-f0-9]{64})$/i)?.[1];
   if (!token) return null;
   const digest = await hashToken(token);
-  return await env.DB.prepare(`
+  const now = Date.now();
+  const session = await env.DB.prepare(`
     SELECT users.id, users.email, sessions.id AS sessionId, sessions.expires_at AS expiresAt
     FROM sessions JOIN users ON sessions.user_id = users.id
     WHERE sessions.token_digest = ? AND sessions.expires_at > ?
-  `).bind(digest, Date.now()).first<Session>();
+  `).bind(digest, now).first<Session>();
+  if (!session || session.expiresAt - now > SESSION_LIFETIME - SESSION_RENEW_AFTER) return session;
+  // Signed in and in use: keep the sign-in going. A failed renewal never signs anyone out.
+  const expiresAt = now + SESSION_LIFETIME;
+  try {
+    await env.DB.prepare("UPDATE sessions SET expires_at = ? WHERE id = ? AND expires_at > ?").bind(expiresAt, session.sessionId, now).run();
+    return { ...session, expiresAt };
+  } catch {
+    return session;
+  }
 }
 
 interface PairMember extends User {
@@ -296,6 +315,30 @@ function makePair(rows: PairMember[]): Pair | null {
 
 export async function getPair(env: AccountEnv, userId: string, sessionId?: string): Promise<Pair | null> {
   return makePair((await selectPairMembers(env, userId, sessionId).all<PairMember>()).results);
+}
+
+// Before pairing, each person has a room of their own, so nobody has to wait
+// for their partner to sign up before choosing and watching a film.
+export function soloRoomId(userId: string): string {
+  return `solo:${userId}`;
+}
+
+export interface RoomAccess {
+  id: string;
+  members: User[];
+  solo: boolean;
+}
+
+// The room a session may enter: the pair's room, or a room of your own while
+// unpaired. Null when the session is no longer valid.
+export async function getRoomAccess(env: AccountEnv, userId: string, sessionId: string): Promise<RoomAccess | null> {
+  const pair = await getPair(env, userId, sessionId);
+  if (pair) return { id: pair.id, members: pair.members, solo: false };
+  const user = await env.DB.prepare(`
+    SELECT users.id, users.email FROM sessions JOIN users ON users.id = sessions.user_id
+    WHERE sessions.id = ? AND sessions.user_id = ? AND sessions.expires_at > ?
+  `).bind(sessionId, userId, Date.now()).first<User>();
+  return user ? { id: soloRoomId(user.id), members: [{ id: user.id, email: user.email }], solo: true } : null;
 }
 
 async function accountDetails(_request: Request, env: AccountEnv, session: Session): Promise<Response> {
@@ -355,7 +398,7 @@ async function invitationId(request: Request): Promise<string | null> {
   return typeof id === "string" && /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/.test(id) ? id : null;
 }
 
-async function acceptInvitation(request: Request, env: AccountEnv, session: Session): Promise<Response> {
+async function acceptInvitation(request: Request, env: AccountEnv, session: Session, revoke?: RevokeRoom): Promise<Response> {
   const id = await invitationId(request);
   if (!id) return error(400, "invalid_invitation", "Select an invitation to accept.");
 
@@ -383,7 +426,14 @@ async function acceptInvitation(request: Request, env: AccountEnv, session: Sess
     `).bind(pairId),
   ]);
 
-  return created.results.length ? json({ ok: true }) : invitationUnavailable();
+  if (!created.results.length) return invitationUnavailable();
+  // Move both partners out of their own rooms and into the shared one. The
+  // rooms also notice on their next check, so this is best effort.
+  if (revoke) {
+    const pair = await getPair(env, session.id);
+    await Promise.allSettled((pair?.members ?? []).map(({ id }) => revoke(soloRoomId(id), { reason: "paired" })));
+  }
+  return json({ ok: true });
 }
 
 async function declineInvitation(request: Request, env: AccountEnv, session: Session): Promise<Response> {
@@ -424,13 +474,17 @@ async function changeRoomAccess(
     if (action === "unpair" && !current.pairId) return json({ ok: true });
 
     // Close live access before changing D1 so a failed room request remains retryable.
+    const scope = action === "sign-out" ? { userId: session.id, sessionId: session.sessionId } : {};
     if (current.pairId && revoke) {
       try {
-        const scope = action === "sign-out" ? { userId: session.id, sessionId: session.sessionId } : {};
         await revoke(current.pairId, scope);
       } catch {
         return error(503, "room_unavailable", "Unable to close room access. Please retry.");
       }
+    } else if (revoke) {
+      // A room of your own also drops the session on its next check, so a
+      // failure here doesn't block signing out.
+      await revoke(soloRoomId(session.id), scope).catch(() => undefined);
     }
 
     // The guard prevents a change during revocation from silently removing another room.

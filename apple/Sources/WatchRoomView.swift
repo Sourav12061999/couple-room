@@ -1,285 +1,288 @@
 import SwiftUI
 
+/// The room, routed by phase: the lobby, one of you choosing on a service,
+/// the share stopping, and watching. Chat docks on the trailing edge.
 struct WatchRoomView: View {
     let model: RoomModel
-    let leave: () -> Void
+    let account: AccountModel
     @State private var showChat = false
+    @State private var signingIn: ProviderConfig?
+    /// The cards, opened from the lobby.
+    @State private var picking = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        GeometryReader { geometry in
-            ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
-                    header
-                    if geometry.size.width > 980 && showChat {
-                        HStack(alignment: .top, spacing: 18) {
-                            mainColumn
-                            RoomChat(model: model).frame(width: 290)
-                        }
-                    } else {
-                        mainColumn
-                        if showChat { RoomChat(model: model) }
-                    }
-                }
-                .frame(maxWidth: 1_280)
-                .padding(.horizontal, geometry.size.width > 800 ? 32 : 18)
-                .padding(.vertical, 26)
-                .frame(maxWidth: .infinity)
-            }
-        }
-    }
-
-    private var header: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 14) {
-                heading
-                Spacer(minLength: 20)
-                roomActions
-            }
-            VStack(alignment: .leading, spacing: 12) {
-                heading
-                roomActions
-            }
-        }
-    }
-
-    private var heading: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(model.snapshot?.item?.title ?? "Your watch room").font(RoomTheme.title(38))
-            Text(model.status).font(RoomTheme.text(15)).foregroundStyle(RoomTheme.lavender)
-        }
-    }
-
-    private var roomActions: some View {
-        HStack(spacing: 8) {
-            Button { model.toggleMicrophone() } label: {
-                Label(model.microphone ? "Mute mic" : "Turn on mic", systemImage: model.microphone ? "mic.fill" : "mic.slash")
-            }.buttonStyle(RoomButton()).disabled(!model.partnerOnline)
-            Button { showChat.toggle() } label: {
-                Label(showChat ? "Close chat" : "Chat", systemImage: "bubble.left.and.bubble.right")
-            }.buttonStyle(RoomButton())
-            Button("Leave", action: leave).buttonStyle(RoomButton())
-        }
-    }
-
-    private var mainColumn: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        HStack(spacing: 0) {
             stage
-            seats
-            if let snapshot = model.snapshot, snapshot.phase == "playback", let item = snapshot.item {
-                PlaybackControls(model: model, snapshot: snapshot, item: item)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if showChat && !model.solo {
+                RoomChat(model: model) { showChat = false }
+                    .frame(width: 310)
+                    .transition(reduceMotion ? .opacity : .move(edge: .trailing).combined(with: .opacity))
             }
-            if let error = model.error { RoomNotice(message: error) }
-            if model.mediaNeedsReconnect {
-                Button("Reconnect live media") { model.reconnectMedia() }.buttonStyle(RoomButton())
+        }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: showChat)
+        // Choosing a title takes the room out of the lobby, and the cards with it.
+        .onChange(of: model.snapshot?.phase) { _, phase in if phase != nil && phase != "lobby" { picking = false } }
+        .sheet(item: $signingIn) { provider in
+            // The sheet is never shared: a share that runs meanwhile is hidden.
+            SignInSheet(provider: provider, partnerName: model.partner?.firstName, apiBase: model.apiBase)
+                .onAppear { model.setPrivateBrowsing(true) }
+                .onDisappear { model.setPrivateBrowsing(false) }
+        }
+        // In a room of your own, keep an eye out for invitations and acceptance.
+        .task(id: model.solo) {
+            guard model.solo else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(8))
+                await account.refreshQuietly()
             }
-            if !model.connected {
-                HStack {
-                    Button("Reconnect") { model.open() }.buttonStyle(RoomButton())
-                    Button("Use this device") { model.close(); model.open(takeover: true) }.buttonStyle(RoomButton())
-                }
-            }
-        }.frame(maxWidth: .infinity)
+        }
     }
 
     @ViewBuilder private var stage: some View {
-        if let snapshot = model.snapshot {
-            switch snapshot.phase {
-            case "playback":
-                NativeVideoView(player: model.playback.player)
-                    .aspectRatio(16.0 / 9, contentMode: .fit)
-                    .background(Color.black)
-                    .clipShape(RoundedRectangle(cornerRadius: 18))
-                    .accessibilityLabel("Your video")
-            case "closingShare":
-                VStack(spacing: 14) {
-                    ProgressView()
-                    Text("Stopping screen share").font(RoomTheme.title(25))
-                    if model.isLead && !model.ownsShare && !snapshot.share.acknowledged.contains(model.me.id) {
-                        RoomNotice(message: "Stop sharing on the device that started the share.")
-                    }
-                    if let error = model.error, model.ownsShare {
-                        RoomNotice(message: error)
-                        Button("Retry stopping share") { model.stopSharing() }.buttonStyle(RoomButton())
-                    }
-                }.padding(25).frame(maxWidth: .infinity, minHeight: 225).roomPanel()
-            default:
-                if model.isLead {
-                    DiscoveryStage(model: model, share: snapshot.share)
-                        .background(RoomCaptureWindow(media: model.media))
-                } else if snapshot.share.status == "live" {
-                    RoomRemoteVideo(media: model.media)
-                        .aspectRatio(16.0 / 9, contentMode: .fit)
-                        .clipShape(RoundedRectangle(cornerRadius: 18))
-                        .accessibilityLabel("\(model.partner.name)’s shared browsing screen")
-                } else {
-                    VStack(spacing: 9) {
-                        Image(systemName: "rectangle.on.rectangle").font(.system(size: 26, weight: .light)).accessibilityHidden(true)
-                        Text(snapshot.share.status == "starting" ? "Connecting screen share" : "\(model.partner.name) is choosing a video")
-                            .font(RoomTheme.title(25)).multilineTextAlignment(.center)
-                    }.padding(24).frame(maxWidth: .infinity, minHeight: 225).roomPanel()
-                }
-            }
-        } else {
-            ProgressView("Connecting to your room").frame(maxWidth: .infinity, minHeight: 230).roomPanel()
-        }
-    }
-
-    private var seats: some View {
-        HStack(spacing: 8) {
-            seat(model.me, own: true, trailing: false)
-            if model.snapshot?.item != nil {
-                Text(readableTime(model.playback.displayMs))
-                    .font(RoomTheme.title(24).monospacedDigit())
-                    .accessibilityLabel("Shared time \(readableTime(model.playback.displayMs))")
+        switch model.snapshot?.phase {
+        case "browsing": ServiceStage(model: model, showChat: $showChat)
+        case "closingShare": ClosingShareStage(model: model)
+        case "playback": WatchStage(model: model, showChat: $showChat)
+        default:
+            if picking {
+                TitlesView(model: model) { picking = false }
             } else {
-                Image(systemName: "link").font(.system(size: 15, weight: .light)).foregroundStyle(RoomTheme.lavender)
-                    .accessibilityHidden(true)
+                LobbyView(model: model, account: account, showChat: $showChat, signIn: { signingIn = $0 }, pick: { picking = true })
             }
-            seat(model.partner, own: false, trailing: true)
-        }.padding(.vertical, 11).padding(.horizontal, 13).roomPanel()
-    }
-
-    private func seat(_ user: RoomUser, own: Bool, trailing: Bool) -> some View {
-        let player = model.snapshot?.players[user.id]
-        let state = player?.description ?? "Connecting"
-        return VStack(alignment: trailing ? .trailing : .leading, spacing: 3) {
-            Text(own ? "You" : user.name).font(RoomTheme.text(16).weight(.semibold)).lineLimit(1)
-            Text(state).font(RoomTheme.text(13))
-                .foregroundStyle(player?.status == "buffering" || player?.status == "blocked" ? RoomTheme.amber : RoomTheme.lavender)
         }
-        .frame(maxWidth: .infinity, alignment: trailing ? .trailing : .leading)
-        .accessibilityElement(children: .combine)
     }
 }
 
-private struct DiscoveryStage: View {
+/// Mic and chat, in every bar of the room. Labelled in the lobby's header,
+/// icons alone in the slimmer bars.
+struct RoomTools: View {
     let model: RoomModel
-    let share: ShareState
+    @Binding var showChat: Bool
+    var labelled = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 15) {
-            ViewThatFits(in: .horizontal) {
-                HStack { title; Spacer(); controls }
-                VStack(alignment: .leading, spacing: 9) { title; controls }
-            }
-            if let catalog = model.catalog {
-                ForEach(catalog.items) { item in
-                    Button { model.choose(item) } label: {
-                        HStack(spacing: 14) {
-                            ZStack {
-                                RoundedRectangle(cornerRadius: 9).fill(RoomTheme.ink)
-                                Image(systemName: "play.rectangle").font(.system(size: 24, weight: .light)).foregroundStyle(RoomTheme.lilac)
-                            }.frame(width: 78, height: 52).accessibilityHidden(true)
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(item.title).font(RoomTheme.title(22)).foregroundStyle(RoomTheme.cream)
-                                Text("Test video · \(readableTime(item.durationMs))").font(RoomTheme.text(14)).foregroundStyle(RoomTheme.lavender)
-                            }
-                            Spacer()
-                            Image(systemName: "arrow.right").foregroundStyle(RoomTheme.lilac).accessibilityHidden(true)
-                        }.padding(10).contentShape(Rectangle())
-                    }.buttonStyle(.plain).roomPanel().accessibilityHint("Loads this video on both devices")
+        if model.partner != nil {
+            HStack(spacing: 8) {
+                Button { model.toggleMicrophone() } label: {
+                    Label("Mic", systemImage: model.microphone ? "mic.fill" : "mic.slash")
                 }
-                ForEach(catalog.providers) { provider in
-                    HStack {
-                        Text(provider.name).font(RoomTheme.text(15))
-                        Spacer()
-                        if provider.status == "approval-required" {
-                            Text("Awaiting provider access").font(RoomTheme.text(13)).foregroundStyle(RoomTheme.lavender)
+                .buttonStyle(RoomToolButton(lit: model.microphone))
+                .disabled(!model.partnerOnline)
+                .help(model.microphone ? "Mute your mic" : "Turn on your mic")
+                .accessibilityLabel(model.microphone ? "Mute your mic" : "Turn on your mic")
+                Button { showChat.toggle() } label: {
+                    Label("Chat", systemImage: "bubble.left.and.bubble.right")
+                }
+                .buttonStyle(RoomToolButton(lit: showChat))
+                .help(showChat ? "Close chat" : "Open chat")
+                .accessibilityLabel(showChat ? "Close chat" : "Open chat")
+            }
+            .labelStyle(ToolLabelStyle(labelled: labelled))
+        }
+    }
+
+    private struct ToolLabelStyle: LabelStyle {
+        let labelled: Bool
+
+        func makeBody(configuration: Configuration) -> some View {
+            HStack(spacing: 6) {
+                configuration.icon.font(.system(size: 12, weight: .semibold))
+                if labelled { configuration.title }
+            }
+        }
+    }
+}
+
+/// Room problems and the ways out of them.
+struct RoomAlerts: View {
+    let model: RoomModel
+    var also: String? = nil
+
+    var body: some View {
+        let offline = !model.connected && model.error != nil
+        if model.error != nil || also != nil || model.mediaNeedsReconnect || offline {
+            VStack(alignment: .leading, spacing: 10) {
+                if let error = model.error { RoomNotice(message: error) }
+                if let also { RoomNotice(message: also) }
+                if model.mediaNeedsReconnect || offline {
+                    HStack(spacing: 8) {
+                        if model.mediaNeedsReconnect && model.connected {
+                            Button("Reconnect voice and screen") { model.reconnectMedia() }
                         }
-                    }.padding(.horizontal, 2)
+                        if offline {
+                            Button("Reconnect") { model.open() }
+                            Button("Use this device") { model.close(); model.open(takeover: true) }
+                        }
+                    }
+                    .buttonStyle(RoomButton(compact: true))
                 }
-            } else {
-                Button("Load videos") { Task { await model.refreshCatalog() } }.buttonStyle(RoomButton())
             }
-        }.padding(20).frame(maxWidth: .infinity, alignment: .leading).roomPanel()
-    }
-
-    private var title: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text("Choose a video").font(RoomTheme.title(26))
-            if share.status != "off" {
-                Text(share.status == "live" ? "Your screen is live" : "Starting screen share")
-                    .font(RoomTheme.text(14)).foregroundStyle(RoomTheme.amber)
-            }
-        }
-    }
-
-    private var controls: some View {
-        HStack(spacing: 8) {
-            if share.status == "off" {
-                Button("Share screen") { model.startSharing() }.buttonStyle(RoomButton(primary: true)).disabled(!model.partnerOnline)
-                Button("Pass control") { model.command("pass") }.buttonStyle(RoomButton()).disabled(!model.partnerOnline)
-            } else {
-                Button("Stop sharing") { model.stopSharing() }.buttonStyle(RoomButton())
-            }
+            .frame(maxWidth: 640, alignment: .leading)
         }
     }
 }
 
-private struct PlaybackControls: View {
+/// Your seat and your partner's, with the rings between them. Both glow gold
+/// only while you're together.
+struct SeatsPair: View {
     let model: RoomModel
-    let snapshot: RoomSnapshot
-    let item: CatalogItem
-    @State private var seekPosition: Double?
-    @State private var dragging = false
+    var labelled = true
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Slider(value: Binding(get: { min(seekPosition ?? model.playback.displayMs, item.durationMs) }, set: { value in
-                if dragging { seekPosition = value } else { model.seek(value) }
-            }),
-                   in: 0...max(1, item.durationMs), onEditingChanged: { editing in
-                dragging = editing
-                if !editing, let value = seekPosition { model.seek(value); seekPosition = nil }
-            }).accessibilityLabel("Shared playback position")
-            HStack(spacing: 10) {
-                Button(snapshot.timeline.intent ? "Pause both" : "Play together") {
-                    model.command(snapshot.timeline.intent ? "pause" : "play")
-                }.buttonStyle(RoomButton(primary: true))
-                Text(readableTime(item.durationMs)).font(RoomTheme.text(14).monospacedDigit()).foregroundStyle(RoomTheme.lavender)
-                Spacer()
-                if snapshot.players[model.me.id]?.status == "blocked" {
-                    Button("Retry playback") { model.seek(snapshot.timeline.positionMs) }.buttonStyle(RoomButton())
-                }
-                if model.isLead {
-                    Button("Choose another video") { model.command("return") }.buttonStyle(RoomButton())
+        let together = model.partnerOnline
+        let partnerName = model.partner?.firstName ?? "Your partner"
+        HStack(alignment: .top, spacing: 18) {
+            seat(name: model.me.name, label: "You", present: model.connected, together: together)
+            Rings(size: 18, lit: together).padding(.top, 20)
+            seat(name: model.partner?.name, label: model.partner == nil ? "Saved for your partner" : partnerName,
+                 present: together, together: together)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(together ? "You and \(partnerName) are both here" : model.partner == nil ? "A seat is saved for your partner" : "\(partnerName) isn’t here yet")
+    }
+
+    private func seat(name: String?, label: String, present: Bool, together: Bool) -> some View {
+        VStack(spacing: 6) {
+            SeatView(name: name, present: present, together: together)
+            if labelled {
+                Text(label).font(RoomTheme.text(13, weight: .medium)).foregroundStyle(RoomTheme.mauve).lineLimit(1)
+            }
+        }
+        .frame(width: labelled ? 132 : 84)
+    }
+}
+
+/// Two small seats for the slim bars.
+struct MiniSeats: View {
+    let model: RoomModel
+
+    var body: some View {
+        let together = model.partnerOnline
+        HStack(spacing: -6) {
+            mini(model.me.name, present: true, together: together)
+            mini(model.partner?.name, present: together, together: together)
+        }
+        .accessibilityHidden(true)
+    }
+
+    private func mini(_ name: String?, present: Bool, together: Bool) -> some View {
+        let edge = together ? RoomTheme.marquee : present ? RoomTheme.blush : RoomTheme.mauve.opacity(0.4)
+        return Circle()
+            .fill(present ? RoomTheme.plush : RoomTheme.night)
+            .overlay { Circle().strokeBorder(edge, lineWidth: 1.5) }
+            .overlay {
+                if present, let name {
+                    Text(String(name.prefix(1)).uppercased()).font(RoomTheme.display(16))
+                        .foregroundStyle(together ? RoomTheme.marquee : RoomTheme.moonlight)
                 }
             }
-        }.padding(12).roomPanel()
+            .frame(width: 28, height: 28)
+            .shadow(color: together ? RoomTheme.marquee.opacity(0.35) : .clear, radius: 6)
+    }
+}
+
+/// The resting stage: a dark screen with the glow of a projector on it.
+struct Curtain<Content: View>: View {
+    var glow: Color = RoomTheme.blush
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        VStack(spacing: 12) { content }
+            .multilineTextAlignment(.center)
+            .padding(28)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background {
+                RoundedRectangle(cornerRadius: 18, style: .continuous).fill(RoomTheme.night)
+                    .overlay {
+                        EllipticalGradient(colors: [glow.opacity(0.16), RoomTheme.night.opacity(0)],
+                                           center: .top, startRadiusFraction: 0, endRadiusFraction: 0.7)
+                            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    }
+            }
+            .overlay { RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(RoomTheme.line) }
+    }
+}
+
+/// Between choosing and watching, while both devices stop the share.
+private struct ClosingShareStage: View {
+    let model: RoomModel
+
+    var body: some View {
+        let share = model.snapshot?.share
+        Curtain(glow: model.service.map(Color.init(accentOf:)) ?? RoomTheme.blush) {
+            ProgressView().controlSize(.small).tint(RoomTheme.blush)
+            Text("Stopping screen share").font(RoomTheme.display(32))
+            if model.isLead && !model.ownsShare && !(share?.acknowledged.contains(model.me.id) ?? true) {
+                RoomNotice(message: "Stop sharing on the device that started the share.").fixedSize()
+            }
+            if let error = model.error, model.ownsShare {
+                RoomNotice(message: error).fixedSize()
+                Button("Retry stopping share") { model.stopSharing() }.buttonStyle(RoomButton(compact: true))
+            }
+        }
+        .padding(24)
     }
 }
 
 private struct RoomChat: View {
     let model: RoomModel
+    let close: () -> Void
     @State private var draft = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Chat").font(RoomTheme.title(24))
+            HStack {
+                Text("Chat").font(RoomTheme.display(28)).accessibilityAddTraits(.isHeader)
+                Spacer()
+                Button(action: close) { Image(systemName: "xmark").font(.system(size: 11, weight: .bold)) }
+                    .buttonStyle(RoomToolButton())
+                    .help("Close chat")
+                    .accessibilityLabel("Close chat")
+            }
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 8) {
-                        if messages.isEmpty { Text("Messages you send here are visible to both of you.").font(RoomTheme.text(14)).foregroundStyle(RoomTheme.lavender) }
+                        if messages.isEmpty {
+                            Text("Only the two of you can see these messages.").font(RoomTheme.text(14)).foregroundStyle(RoomTheme.mauve)
+                        }
                         ForEach(messages) { message in
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(message.userId == model.me.id ? "You" : model.partner.name)
-                                    .font(RoomTheme.text(13).weight(.semibold)).foregroundStyle(RoomTheme.lilac)
+                            let mine = message.userId == model.me.id
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(mine ? "You" : model.partner?.firstName ?? "Your partner")
+                                    .font(RoomTheme.text(12, weight: .medium))
+                                    .foregroundStyle(mine ? RoomTheme.blush : RoomTheme.marquee)
                                 Text(message.text).font(RoomTheme.text(15)).textSelection(.enabled)
-                            }.frame(maxWidth: .infinity, alignment: .leading).padding(8)
-                                .background(RoomTheme.ink.opacity(0.62), in: RoundedRectangle(cornerRadius: 8))
+                            }
+                            .padding(.horizontal, 14).padding(.vertical, 9)
+                            .background((mine ? RoomTheme.blush : RoomTheme.marquee).opacity(mine ? 0.16 : 0.12),
+                                        in: UnevenRoundedRectangle(topLeadingRadius: 18, bottomLeadingRadius: mine ? 18 : 6,
+                                                                   bottomTrailingRadius: mine ? 6 : 18, topTrailingRadius: 18))
+                            .frame(maxWidth: 240, alignment: .leading)
+                            .frame(maxWidth: .infinity, alignment: mine ? .trailing : .leading)
+                            .accessibilityElement(children: .combine)
                         }
                         Color.clear.frame(height: 1).id("latestMessage")
                     }
-                }.frame(minHeight: 150, maxHeight: 290).onChange(of: messages.last?.id, initial: true) { _, _ in
+                }
+                .frame(maxHeight: .infinity)
+                .onChange(of: messages.last?.id, initial: true) { _, _ in
                     proxy.scrollTo("latestMessage", anchor: .bottom)
                 }
             }
-            HStack(spacing: 7) {
-                TextField("Message", text: $draft).roomField().onSubmit(send)
-                Button(action: send) { Image(systemName: "arrow.up").accessibilityLabel("Send message") }
-                    .buttonStyle(RoomButton(primary: true)).disabled(!canSend)
+            HStack(spacing: 8) {
+                RoomTextField(label: "Message", text: $draft, submit: send)
+                Button(action: send) {
+                    Image(systemName: "arrow.up").font(.system(size: 15, weight: .bold)).accessibilityLabel("Send message")
+                }
+                .buttonStyle(RoomButton(primary: true, compact: true)).disabled(!canSend)
             }
-        }.padding(15).roomPanel()
+        }
+        .padding(16)
+        .frame(maxHeight: .infinity)
+        .background(RoomTheme.night.opacity(0.6))
+        .overlay(alignment: .leading) { Rectangle().fill(RoomTheme.line).frame(width: 1) }
     }
 
     private var messages: [ChatMessage] { model.snapshot?.messages ?? [] }
@@ -292,7 +295,9 @@ private struct RoomChat: View {
     }
 }
 
-private func readableTime(_ ms: Double) -> String {
-    let count = Int(max(0, ms) / 1_000)
+func readableTime(_ ms: Double) -> String {
+    let count = Int(max(0, ms.isFinite ? ms : 0) / 1_000)
+    let hours = count / 3_600
+    if hours > 0 { return String(format: "%d:%02d:%02d", hours, (count % 3_600) / 60, count % 60) }
     return String(format: "%d:%02d", count / 60, count % 60)
 }

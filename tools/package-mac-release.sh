@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
-# Package the universal Mac Release app for direct download without an Apple
-# Developer account. The app is signed ad hoc and is not notarized, so the
-# first launch needs System Settings → Privacy & Security → Open Anyway.
+# Package the universal Mac Release app as an installer disk image for direct
+# download without an Apple Developer account. The window shows Couple Room
+# next to Applications over a background that says what to do; the app is
+# signed ad hoc and is not notarized, so the first launch needs System
+# Settings → Privacy & Security → Open Anyway (the background says so too).
+#
+# Needs python3 to fetch dmgbuild, which writes the window layout without
+# driving Finder. Set COUPLE_DMGBUILD to an installed dmgbuild to skip that.
 set -euo pipefail
 
 if [[ $# -ne 3 ]]; then
@@ -12,9 +17,12 @@ fi
 app=$1
 license=$2
 archive=$3
+root="$(cd "$(dirname "$0")/.." && pwd)"
 framework="$app/Contents/Frameworks/LiveKitWebRTC.framework"
 info="$app/Contents/Info.plist"
-entitlements="$(cd "$(dirname "$0")/.." && pwd)/apple/Config/Mac.entitlements"
+entitlements="$root/apple/Config/Mac.entitlements"
+packaging="$root/apple/Packaging"
+dmgbuild_version=2.0.0
 
 : "${COUPLE_API_URL:?Set the deployed Worker HTTPS URL}"
 
@@ -24,6 +32,11 @@ if [[ ! -f "$license" || ! -d "$framework" || ! -f "$info" || "$COUPLE_API_URL" 
 fi
 [[ $(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$info") == dev.coupleroom.app ]]
 [[ $(/usr/libexec/PlistBuddy -c 'Print :CoupleAPIURL' "$info") == "$COUPLE_API_URL" ]]
+if [[ $(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconName' "$info" 2>/dev/null) != AppIcon ||
+      ! -f "$app/Contents/Resources/AppIcon.icns" ]]; then
+  echo 'The app has no icon. Build it from apple/project.yml, which compiles the AppIcon asset.' >&2
+  exit 1
+fi
 /usr/bin/lipo "$app/Contents/MacOS/CoupleRoom" -verify_arch arm64 x86_64
 /usr/bin/lipo "$framework/LiveKitWebRTC" -verify_arch arm64 x86_64
 
@@ -31,14 +44,18 @@ umask 077
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/coupleroom-package.XXXXXX")
 mount="$scratch/mount"
 cleanup() {
-  if [[ -d "$mount/CoupleRoom.app" ]]; then hdiutil detach "$mount" -quiet || hdiutil detach "$mount" -force -quiet || true; fi
+  if [[ -e "$mount/Applications" ]]; then hdiutil detach "$mount" -quiet || hdiutil detach "$mount" -force -quiet || true; fi
   rm -rf "$scratch"
 }
 trap cleanup EXIT
 
-mkdir "$scratch/distribution"
-ditto "$app" "$scratch/distribution/CoupleRoom.app"
-bundle="$scratch/distribution/CoupleRoom.app"
+# The name people see in Finder and Applications. The executable inside keeps
+# its build name, and a bundle's folder name is not part of its signature.
+bundle="$scratch/Couple Room.app"
+ditto "$app" "$bundle"
+
+# The WebRTC license ships inside the app, so the window only shows the app.
+cp "$license" "$bundle/Contents/Resources/WebRTC-LICENSE.txt"
 
 # Ad hoc signatures need no certificate. Hardened runtime is left off because
 # it only matters for notarization and would enforce library validation.
@@ -48,35 +65,28 @@ codesign --verify --deep --strict "$bundle"
 details=$(codesign -dv "$bundle" 2>&1)
 [[ $details == *$'\nSignature=adhoc\n'* ]]
 
-cp "$license" "$scratch/distribution/WebRTC-LICENSE.txt"
-cat > "$scratch/distribution/INSTALL.txt" <<'TEXT'
-Couple Room for Mac
-
-1. Drag Couple Room onto the Applications folder in this window.
-2. Open it from Applications. macOS says it can't check the app for malicious software,
-   because this build is not notarized by Apple.
-3. Open System Settings → Privacy & Security, scroll to Security, and
-   choose Open Anyway next to the Couple Room message. Confirm with your
-   password or Touch ID.
-
-You only need to do this once for each new version.
-TEXT
-
-# A compressed disk image whose window shows the app next to a link to
-# Applications, the usual drag-to-install layout.
-ln -s /Applications "$scratch/distribution/Applications"
+dmgbuild=${COUPLE_DMGBUILD:-}
+if [[ -z $dmgbuild ]]; then
+  python3 -m venv "$scratch/venv"
+  "$scratch/venv/bin/pip" install --quiet --disable-pip-version-check "dmgbuild==$dmgbuild_version"
+  dmgbuild="$scratch/venv/bin/dmgbuild"
+fi
 mkdir -p "$(dirname "$archive")"
-hdiutil create -quiet -volname 'Couple Room' -srcfolder "$scratch/distribution" \
-  -fs HFS+ -format UDZO -imagekey zlib-level=9 -ov "$scratch/release.dmg"
+"$dmgbuild" -s "$packaging/dmg-settings.py" \
+  -D app="$bundle" \
+  -D background="$packaging/dmg-background.png" \
+  -D volume_icon="$bundle/Contents/Resources/AppIcon.icns" \
+  'Couple Room' "$scratch/release.dmg" >/dev/null
 hdiutil verify -quiet "$scratch/release.dmg"
 
 # Check what a person gets: mount read-only and out of Finder's sight.
 mkdir "$mount"
 hdiutil attach -quiet -nobrowse -readonly -mountpoint "$mount" "$scratch/release.dmg"
-codesign --verify --deep --strict "$mount/CoupleRoom.app"
-[[ $(codesign -dv "$mount/CoupleRoom.app" 2>&1) == *$'\nSignature=adhoc\n'* ]]
+[[ $(cd "$mount" && ls -1 | tr '\n' '|') == 'Applications|Couple Room.app|' ]]
 [[ $(readlink "$mount/Applications") == /Applications ]]
-[[ -f "$mount/INSTALL.txt" && -f "$mount/WebRTC-LICENSE.txt" ]]
+[[ -f "$mount/.background.tiff" && -f "$mount/.DS_Store" && -f "$mount/.VolumeIcon.icns" ]]
+codesign --verify --deep --strict "$mount/Couple Room.app"
+[[ $(codesign -dv "$mount/Couple Room.app" 2>&1) == *$'\nSignature=adhoc\n'* ]]
 hdiutil detach "$mount" -quiet
 
 size=$(stat -f %z "$scratch/release.dmg")

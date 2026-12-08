@@ -6,6 +6,8 @@ Two partners on Mac and Android can sign in with separate email codes, pair thei
 
 **Update, 2026-12-06.** The first release targets Mac and Android, both downloaded directly from the project site with no app store account. The Mac app stays in SwiftUI and ships signed ad hoc. The Android app is React Native with a TypeScript port of the room core. The iPad target stays in the codebase but isn't distributed until an Apple Developer account is available. Where this document says iPad below, the Android client now fills that role. [Mac and Android clients](2026-12-06-mac-android-clients-design.md)
 
+**Update, 2026-12-07.** Watching now uses the services' own websites. The room opens on a lobby of Netflix, YouTube, Crunchyroll and Prime Video; Disney+ is left out for now. Whoever picks a service becomes the chooser and browses it in an in-app browser that is shared live with their partner. Pressing play on a title chooses it, and each person then watches it in their own in-app browser, signed in to their own account, with the room keeping both players in step through an injected player bridge. Netflix plays on Mac only. The room gains a `lobby` phase, titles identified by their watch address, per-device service lists, and a share that hides while the chooser signs in. Where this document describes approved provider integrations and catalog access below, that approach is superseded. [Watch together on real services](2026-12-07-watch-together-design.md)
+
 ## Client and playback approach
 
 **Proposed client.** Use one SwiftUI codebase with native macOS and iPadOS targets. Both share the account, room, and playback UI and use platform-specific capture. This keeps the initial Apple release within one client project and leaves the HTTPS and WebSocket interfaces available to future apps. A shared framework such as Flutter would carry more UI code to future platforms and need native capture integrations on both Apple platforms. [Flutter platform support](https://docs.flutter.dev/reference/supported-platforms)
@@ -40,10 +42,10 @@ The Worker runs in the Cloudflare runtime with separate local, staging, and prod
 ## Room flow
 
 1. Each person enters their own email and verifies a short-lived, single-use code. Bound resend and verification attempts. Store the code as a server-keyed digest and consume it atomically. Store session credentials in Keychain and give users a way to revoke them by signing out.
-2. One person invites their partner by email. The intended recipient signs in and accepts. Create the pair and both memberships in one transaction, with a unique membership per user. Concurrent invites and acceptances must leave at most one active partner for either account. Either person can end the pairing or delete their account from settings. Both actions close the room and revoke its access.
-3. Partners enter their private room. One active device per partner can control the room. The room grants one browsing role, with an explicit handoff when partners switch. The browsing partner grants OS permission to share the room’s discovery view. Show a live share indicator and stop-sharing control while capture is active. The receiving partner can watch and talk. The screen track carries the discovery view with audio disabled. Use a window filter on Mac and in-app capture on iPad. Stop capture before opening an account screen or switching out of the discovery view. [Mac window capture](https://developer.apple.com/documentation/screencapturekit/capturing-screen-content-in-macos) · [iPad capture API](https://developer.apple.com/documentation/replaykit/rpscreenrecorder)
+2. One person invites their partner by email. The intended recipient signs in and accepts. Create the pair and both memberships in one transaction, with a unique membership per user. Concurrent invites and acceptances must leave at most one active partner for either account. Either person can end the pairing or delete their account from settings. Both actions close the room and revoke its access. Until they are paired, a signed-in person has a room of their own (`solo:<user id>`) where they can choose and watch a film. Chat, voice and screen sharing need a partner. When an invitation is accepted, both solo rooms close with code 4004 and the clients move into the shared room.
+3. Partners enter their private room. Neither has to wait for the other to arrive. One active device per partner can control the room. The room grants one browsing role, with an explicit handoff when partners switch. The browsing partner grants OS permission to share the room’s discovery view. Show a live share indicator and stop-sharing control while capture is active. The receiving partner can watch and talk. The screen track carries the discovery view with audio disabled. Use a window filter on Mac and in-app capture on iPad. Stop capture before opening an account screen or switching out of the discovery view. [Mac window capture](https://developer.apple.com/documentation/screencapturekit/capturing-screen-content-in-macos) · [iPad capture API](https://developer.apple.com/documentation/replaykit/rpscreenrecorder)
 4. When the lead chooses a title, the room first ends the share. The lead stops the OS capture and unpublishes the screen track. The other device detaches the stream. Only after the handoff succeeds does the room authorize the players to load. If stopping fails or the lead drops mid-handoff, keep playback blocked until the share has been cleared. Returning to browsing requires an explicit share start.
-5. Each player reports readiness for the same provider title, episode and edition. Start at a future room-clock time after both partners are ready. Room playback controls apply to both players after the room confirms the new state. The session returns to the selected title and position when either partner securely reconnects.
+5. Each player reports readiness for the same provider title, episode and edition. Start at a future room-clock time once every partner who is present is ready. A partner who hasn't arrived doesn't hold up the film. A partner who joins mid-film holds both players, and both start together from the current position. A partner who drops out mid-film holds it until they return or the other presses play. Room playback controls apply to both players after the room confirms the new state. The session returns to the selected title and position when either partner securely reconnects.
 
 ## Playback and recovery
 
@@ -66,19 +68,19 @@ The room has one shared stage. During browsing it shows the lead’s catalog or 
 
 ```text
 ┌─────────────────────────────────────────────────┐
-│ Partner is browsing               Pass control  │
+│ Blake is choosing the film       Pass control   │
 │                                                 │
 │                 Shared view                     │
 │                                                 │
-│ You · Watching                   Partner · Live │
+│   [A] Alex, here       ◎◎       [B] Blake, here │
 └─────────────────────────────────────────────────┘
 
 ┌─────────────────────────────────────────────────┐
 │                   Local video                   │
 │                                                 │
-│ You · Ready        24:18    Partner · Buffering │
-│                            Waiting for both     │
+│        24:18        ( Pause both )      1:52:06 │
+│   [A] Alex, ready     ◎◎     [B] Blake, buffering│
 └─────────────────────────────────────────────────┘
 ```
 
-Use ink `#171827` for the room, slate `#252741` for controls, cream `#F8F0E8` for primary text, lavender `#BDB9D4` for secondary text, lilac `#DCC6FF` for primary actions, and amber `#F5BE78` for interruptions. Use Bricolage Grotesque for the room title and Atkinson Hyperlegible Next for controls, participant names, and status. Pair text with any color-coded state. Keep the role, share indicator, and recovery action readable with a keyboard, VoiceOver, or touch.
+The look is a private screening room. Use night `#120B16` and velvet `#1D1322` for the room, curtain `#3B2236` and plush `#2A1C31` for surfaces, moonlight `#F5EDE3` for primary text, mauve `#BBAEB8` for secondary text, blush `#F4A6A0` for your actions, marquee gold `#E9C98F` only when the two of you are together, and ember `#FF9C93` for warnings. Each person has a cinema seat with their initial, and both seats and the two-rings mark turn gold when both are present. Use Cormorant Garamond SemiBold Italic for titles and Jost for controls, names and status. Write status as plain sentences such as “Watching together” or “Blake lost connection”. Pair text with any color-coded state. Keep the role, share indicator, and recovery action readable with a keyboard, VoiceOver, or touch.

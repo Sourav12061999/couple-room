@@ -75,7 +75,8 @@ export class WatchApi {
 
   roomSocketUrl(deviceId: string, instanceId: string, takeover: boolean): string {
     const origin = this.base.replace(/^http/, 'ws');
-    const query = `deviceId=${encodeURIComponent(deviceId)}&instanceId=${encodeURIComponent(instanceId)}`;
+    // v names the room protocol; the server tells older apps to update.
+    const query = `v=2&deviceId=${encodeURIComponent(deviceId)}&instanceId=${encodeURIComponent(instanceId)}`;
     return `${origin}/v1/room?${query}${takeover ? '&takeover=1' : ''}`;
   }
 }

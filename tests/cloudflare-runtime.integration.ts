@@ -30,19 +30,53 @@ test('a verified pair uses the Worker and two room sockets', { timeout: 30_000 }
     const mac = await register('mac@example.com');
     const ipad = await register('ipad@example.com');
     const stranger = await register('stranger@example.com');
-    const denied = await runtime.dispatchFetch(`${origin}/v1/room?deviceId=other-device&instanceId=other-app`, {
+    // Someone without a partner yet gets a room of their own, without voice or screen sharing.
+    const own = await runtime.dispatchFetch(`${origin}/v1/room?v=2&deviceId=other-device&instanceId=other-app`, {
       headers: { authorization: `Bearer ${stranger.token}`, upgrade: 'websocket' },
     });
-    assert.equal(denied.status, 403);
+    assert.equal(own.status, 101);
+    const ownSocket = own.webSocket;
+    assert.ok(ownSocket);
+    const ownInbox: Array<any> = [];
+    ownSocket.addEventListener('message', (event) => ownInbox.push(JSON.parse(String(event.data))));
+    ownSocket.accept();
+    for (let i = 0; i < 200 && !ownInbox.some((entry) => entry.type === 'state'); i += 1) await new Promise((resolve) => setTimeout(resolve, 15));
+    const ownRoom = ownInbox.find((entry) => entry.type === 'state')?.room;
+    assert.deepEqual(ownRoom.members, [stranger.user]);
+    assert.equal(ownRoom.leaderId, stranger.user.id);
+    const relay = await json('/v1/room/relay', { method: 'POST', token: stranger.token });
+    assert.equal(relay.status, 403);
+    ownSocket.close();
+    // Mac has a room of its own before pairing; pairing closes it so the app moves to the shared room.
+    const solo = await runtime.dispatchFetch(`${origin}/v1/room?v=2&deviceId=mac-device&instanceId=mac-solo-app`, {
+      headers: { authorization: `Bearer ${mac.token}`, upgrade: 'websocket' },
+    });
+    assert.equal(solo.status, 101);
+    const soloSocket = solo.webSocket;
+    assert.ok(soloSocket);
+    let soloPongs = 0;
+    soloSocket.addEventListener('message', (event) => { if (JSON.parse(String(event.data)).type === 'pong') soloPongs += 1; });
+    soloSocket.accept();
+    const pongsAfterPing = async () => {
+      const before = soloPongs;
+      for (let i = 0; i < 40; i += 1) {
+        try { soloSocket.send(JSON.stringify({ type: 'ping', at: i })); } catch { break; }
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        if (soloPongs > before) break;
+      }
+      return soloPongs - before;
+    };
+    assert.ok(await pongsAfterPing() > 0, 'own room answers before pairing');
     const invite = await json('/v1/pair/invite', { method: 'POST', token: mac.token, body: { email: ipad.user.email } });
     assert.ok(invite.status < 300);
     const account = await json('/v1/account', { token: ipad.token });
     assert.equal(account.body.invitations[0].direction, 'incoming');
     const accept = await json('/v1/pair/accept', { method: 'POST', token: ipad.token, body: { id: account.body.invitations[0].id } });
     assert.ok(accept.status < 300);
+    assert.equal(await pongsAfterPing(), 0, 'own room closes once paired');
 
-    const attach = async (token: string, deviceId: string) => {
-      const response = await runtime.dispatchFetch(`${origin}/v1/room?deviceId=${deviceId}&instanceId=${deviceId}-app`, {
+    const attach = async (token: string, deviceId: string, instanceId = `${deviceId}-app`) => {
+      const response = await runtime.dispatchFetch(`${origin}/v1/room?v=2&deviceId=${deviceId}&instanceId=${instanceId}`, {
         headers: { authorization: `Bearer ${token}`, upgrade: 'websocket' },
       });
       assert.equal(response.status, 101);
@@ -63,37 +97,110 @@ test('a verified pair uses the Worker and two room sockets', { timeout: 30_000 }
       assert.fail('Room event did not arrive');
     };
     await until(() => devices.every((device) => latest(device)?.players[mac.user.id].online && latest(device)?.players[ipad.user.id].online));
+    assert.equal(latest(devices[0]).phase, 'lobby');
+    const catalog = await json('/v1/catalog', { token: mac.token });
+    assert.deepEqual(catalog.body.providers.map(({ id }: { id: string }) => id), ['netflix', 'youtube', 'crunchyroll', 'prime', 'sample']);
+    const sendTo = (device: typeof devices[number], body: object) => device.socket.send(JSON.stringify(body));
+    // The iPad stands in for a phone: Netflix can't be chosen while it's here.
+    sendTo(devices[1], { type: 'hello', platform: 'android', providers: ['youtube', 'crunchyroll', 'prime', 'sample'] });
+    await until(() => latest(devices[0])?.devices[ipad.user.id]?.platform === 'android');
+    sendTo(devices[0], { type: 'open', revision: latest(devices[0]).revision, activity: 'watch', provider: 'netflix' });
+    await until(() => devices[0].inbox.some((entry) => entry.type === 'error' && /plays on Mac for now/.test(entry.error)));
+    sendTo(devices[0], { type: 'open', revision: latest(devices[0]).revision, activity: 'watch', provider: 'sample' });
+    await until(() => devices.every((device) => latest(device)?.phase === 'browsing' && latest(device)?.provider === 'sample'));
     const [lead, guest] = latest(devices[0]).leaderId === mac.user.id ? devices : [...devices].reverse();
-    const send = (device: typeof lead, body: object) => device.socket.send(JSON.stringify(body));
+    const send = sendTo;
     send(guest, { type: 'shareStart', revision: latest(guest).revision });
     await until(() => guest.inbox.some((entry) => entry.type === 'error'));
     send(lead, { type: 'shareStart', revision: latest(lead).revision });
     await until(() => latest(guest)?.share.status === 'starting');
     const shareId = latest(lead).share.id;
     const leadToken = lead === devices[0] ? mac.token : ipad.token;
-    const replacement = await runtime.dispatchFetch(`${origin}/v1/room?deviceId=replacement-device&instanceId=replacement-app&takeover=1`, {
+    const replacement = await runtime.dispatchFetch(`${origin}/v1/room?v=2&deviceId=replacement-device&instanceId=replacement-app&takeover=1`, {
       headers: { authorization: `Bearer ${leadToken}`, upgrade: 'websocket' },
     });
     assert.equal(replacement.status, 409);
     assert.equal((await replacement.json()).code, 'share-active');
-    send(lead, { type: 'select', revision: latest(lead).revision, itemId: 'sync-test' });
+    send(lead, { type: 'shareHidden', shareId, hidden: true });
+    await until(() => latest(guest)?.share.hidden === true);
+    assert.equal('ownerInstance' in latest(guest).share, false);
+    assert.equal('after' in latest(guest), false);
+    send(lead, { type: 'select', revision: latest(lead).revision, url: `${origin}/sample/watch/sync-test`, title: 'Sync test', positionMs: 0 });
     await until(() => devices.every((device) => latest(device)?.phase === 'closingShare'));
     send(guest, { type: 'shareStopped', shareId });
     await until(() => latest(lead)?.share.acknowledged.length === 1);
     assert.equal(latest(lead).item, null);
     send(lead, { type: 'shareStopped', shareId });
-    await until(() => devices.every((device) => latest(device)?.item?.id === 'sync-test'));
+    await until(() => devices.every((device) => latest(device)?.item?.id === 'sample:sync-test'));
+    assert.equal(latest(guest).share.hidden, false);
+    assert.equal(latest(guest).item.url, `${origin}/sample/watch/sync-test`);
 
     const generation = latest(lead).generation;
-    for (const device of devices) send(device, { type: 'player', generation, status: 'ready', positionMs: 0 });
+    for (const device of devices) send(device, { type: 'player', generation, status: 'ready', positionMs: 0, durationMs: 90_000 });
     await until(() => devices.every((device) => latest(device)?.timeline.playing));
     assert.equal(latest(lead).timeline.anchorMs, latest(guest).timeline.anchorMs);
+    assert.equal(latest(lead).item.durationMs, 90_000);
+
+    send(guest, { type: 'return', revision: latest(guest).revision });
+    await until(() => devices.every((device) => latest(device)?.phase === 'lobby' && latest(device)?.item === null));
+
+    // An app from before the services can't follow this room: it hears why,
+    // its pings are answered so the message stays up, and it doesn't take
+    // over or count as being here.
+    const outdated = await runtime.dispatchFetch(`${origin}/v1/room?deviceId=old-device&instanceId=old-app-instance&takeover=1`, {
+      headers: { authorization: `Bearer ${ipad.token}`, upgrade: 'websocket' },
+    });
+    assert.equal(outdated.status, 101);
+    const outdatedSocket = outdated.webSocket;
+    assert.ok(outdatedSocket);
+    const outdatedInbox: Array<any> = [];
+    outdatedSocket.addEventListener('message', (event) => outdatedInbox.push(JSON.parse(String(event.data))));
+    outdatedSocket.accept();
+    await until(() => outdatedInbox.some((entry) => entry.type === 'error'));
+    assert.equal(outdatedInbox.find((entry) => entry.type === 'error').error, 'Update Couple Room to keep watching together.');
+    outdatedSocket.send(JSON.stringify({ type: 'ping', at: 1 }));
+    await until(() => outdatedInbox.some((entry) => entry.type === 'pong'));
+    sendTo(devices[1], { type: 'hello', platform: 'android', providers: ['youtube', 'sample'] });
+    await until(() => latest(devices[0])?.devices[ipad.user.id]?.providers.length === 2);
+    assert.equal(latest(devices[0]).players[ipad.user.id].online, true);
+    assert.equal(outdatedInbox.some((entry) => entry.type === 'state'), false);
+    outdatedSocket.close();
+
+    // The chooser's app restarting on the same device mid-share gets the
+    // room back: their old app counts as having stopped sharing.
+    send(lead, { type: 'open', revision: latest(lead).revision, activity: 'watch', provider: 'sample' });
+    await until(() => latest(guest)?.phase === 'browsing');
+    send(lead, { type: 'shareStart', revision: latest(lead).revision });
+    await until(() => latest(guest)?.share.status === 'starting');
+    const restartedShare = latest(lead).share.id;
+    const restarted = await attach(leadToken, lead === devices[0] ? 'mac-device' : 'ipad-device', 'restarted-app');
+    await until(() => latest(guest)?.share.status === 'stopping');
+    send(guest, { type: 'shareStopped', shareId: restartedShare });
+    await until(() => latest(restarted)?.phase === 'browsing' && latest(restarted)?.share.status === 'off');
+    restarted.socket.close();
 
     const unpair = await json('/v1/pair', { method: 'DELETE', token: mac.token });
     assert.ok(unpair.status < 300);
     const accountAfter = await json('/v1/account', { token: ipad.token });
     assert.equal(accountAfter.body.pairId, null);
     for (const device of devices) device.socket.close();
+  } finally {
+    await runtime.dispose();
+  }
+});
+
+test('the sample service serves its pages where the app can open them', { timeout: 10_000 }, async () => {
+  const runtime = await startCloudflareRuntime();
+  try {
+    const home = await runtime.dispatchFetch('http://localhost/sample/');
+    assert.equal(home.status, 200);
+    assert.match(home.headers.get('content-type') ?? '', /text\/html/);
+    assert.match(await home.text(), /href="\/sample\/watch\/sync-test"/);
+    const watch = await runtime.dispatchFetch('http://localhost/sample/watch/sync-test');
+    assert.match(await watch.text(), /<video id="film" src="\/media\/sync-test.mp4"/);
+    const missing = await runtime.dispatchFetch('http://localhost/sample/watch/other');
+    await missing.arrayBuffer();
+    assert.equal(missing.status, 404);
   } finally {
     await runtime.dispose();
   }
@@ -152,6 +259,9 @@ test('the production build disables the fixture and loopback debug codes by defa
     const asset = await runtime.dispatchFetch('http://localhost/media/sync-test.mp4');
     await asset.arrayBuffer();
     assert.equal(asset.status, 404);
+    const sample = await runtime.dispatchFetch('http://localhost/sample/');
+    await sample.arrayBuffer();
+    assert.equal(sample.status, 404);
 
     const code = await runtime.dispatchFetch('http://localhost/v1/auth/code', {
       method: 'POST',

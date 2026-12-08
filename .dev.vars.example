@@ -9,3 +9,12 @@ OTP_SECRET=local-fixture-key-replace-before-use
 # The optional REST email adapter needs both values when EMAIL is absent.
 # CF_ACCOUNT_ID=
 # CF_EMAIL_TOKEN=
+
+# Titles for the cards come from the Streaming Availability API
+# (https://www.movieofthenight.com/about/api). Without a key the room still
+# works: local and staging builds show the sample film and series. The Worker
+# only declares this key when it is set here or in the environment of the
+# command that builds or deploys it.
+# STREAMING_API_KEY=
+# A RapidAPI key works too: set this to https://streaming-availability.p.rapidapi.com
+# STREAMING_API_BASE=

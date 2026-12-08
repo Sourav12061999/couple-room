@@ -1,0 +1,15 @@
+<!doctype html>
+<html><head><title>Framed film</title>
+<style>
+  body { margin: 0; background: #222; color: #fff; font: 16px sans-serif; }
+  header { height: 60px; background: #c00; }
+  .wrapper { position: relative; width: 800px; margin: 20px; }
+  .wrapper iframe { width: 800px; height: 450px; border: 0; display: block; }
+  .comments { height: 900px; background: #444; }
+</style></head>
+<body>
+<header id="header">Service header</header>
+<div class="wrapper"><iframe id="player" src="{{OTHER}}/player-frame" allow="autoplay"></iframe></div>
+<iframe id="ad" src="{{OTHER}}/ad-frame" style="width:200px;height:120px;border:0"></iframe>
+<div class="comments" id="comments">Comments</div>
+</body></html>

@@ -1,0 +1,20 @@
+<!doctype html>
+<html><head><title>Short page</title>
+<style>
+  body { margin: 0; background: #222; color: #fff; font: 16px sans-serif; }
+  .layout { display: flex; gap: 24px; padding: 24px; }
+  .column { width: 640px; }
+  .wrap { position: relative; width: 640px; height: 360px; background: #000; }
+  .wrap video { width: 100%; height: 100%; display: block; }
+  h1 { margin: 8px 0; font-size: 24px; }
+  .sidebar { display: none; }
+</style></head>
+<body>
+<div class="layout">
+  <div class="column">
+    <div class="wrap" id="wrap"><video id="v" src="/clip.webm" muted playsinline preload="auto"></video></div>
+    <h1 id="title">Episode title</h1>
+  </div>
+  <aside class="sidebar" id="sidebar">Up next</aside>
+</div>
+</body></html>

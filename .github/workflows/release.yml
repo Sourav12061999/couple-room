@@ -29,6 +29,7 @@ jobs:
       OTP_SECRET: ${{ secrets.OTP_SECRET }}
       TURN_KEY_ID: ${{ secrets.TURN_KEY_ID }}
       TURN_API_TOKEN: ${{ secrets.TURN_API_TOKEN }}
+      STREAMING_API_KEY: ${{ secrets.STREAMING_API_KEY }}
 
   mac:
     needs: checks

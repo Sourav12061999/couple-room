@@ -134,3 +134,28 @@ test('the remote view stream is released on detach and when the track changes', 
   expect(second.release).toHaveBeenCalledWith(false);
   expect(media.remoteStreamUrl).toBeNull();
 });
+
+test('hiding the share sends no video until it is shown again, without stopping it', async () => {
+  const { media, peer } = await connected();
+  const capture = new FakeStream([new FakeTrack('screen')]);
+  displayMedia.mockResolvedValue(capture);
+  await media.startScreenShare();
+  media.setScreenShareHidden(true);
+  media.setScreenShareHidden(true);
+  expect(peer.videoSender.tracks).toEqual([capture.tracks[0], null]);
+  expect(media.screenShareActive).toBe(true);
+  expect(capture.tracks[0].stop).not.toHaveBeenCalled();
+  media.setScreenShareHidden(false);
+  expect(peer.videoSender.tracks).toEqual([capture.tracks[0], null, capture.tracks[0]]);
+});
+
+test('a share started while hidden stays hidden until shown', async () => {
+  const { media, peer } = await connected();
+  const capture = new FakeStream([new FakeTrack('screen')]);
+  displayMedia.mockResolvedValue(capture);
+  media.setScreenShareHidden(true);
+  await media.startScreenShare();
+  expect(peer.videoSender.tracks).toEqual([null]);
+  media.setScreenShareHidden(false);
+  expect(peer.videoSender.tracks).toEqual([null, capture.tracks[0]]);
+});

@@ -20,13 +20,16 @@ class FakeRoom {
   closed = 0;
   leaveResult = true;
   args: Record<string, unknown>;
+  onPaired?: () => void;
+  onEnded?: () => void;
   constructor(args: Record<string, unknown>) { this.args = args; }
+  get pairId() { return this.args.pairId; }
   open() { this.opened += 1; }
   close() { this.closed += 1; }
   async prepareToLeave() { return this.leaveResult; }
 }
 
-function setup(options: { store?: MemoryStore; showDebugCode?: boolean; routes?: Record<string, Route> } = {}) {
+function setup(options: { store?: SecureStore & { values: Map<string, string> }; showDebugCode?: boolean; routes?: Record<string, Route>; now?: () => number } = {}) {
   const store = options.store ?? new MemoryStore();
   const requests: { method: string; path: string; body?: Record<string, string>; auth?: string }[] = [];
   const routes: Record<string, Route> = {
@@ -36,6 +39,7 @@ function setup(options: { store?: MemoryStore; showDebugCode?: boolean; routes?:
     'POST /v1/auth/sign-out': { status: 204 },
     'DELETE /v1/account': { status: 204 },
     'POST /v1/pair/invite': { status: 204 },
+    'DELETE /v1/pair': { status: 204 },
     ...options.routes,
   };
   const fetchImpl: HttpFetch = async (url, init) => {
@@ -52,6 +56,7 @@ function setup(options: { store?: MemoryStore; showDebugCode?: boolean; routes?:
     createRoom: (args) => { const room = new FakeRoom(args); rooms.push(room); return room as unknown as RoomSession; },
     newId: () => `generated-id-${++ids}`,
     showDebugCode: options.showDebugCode ?? false,
+    now: options.now,
   });
   return { account, store, requests, rooms, routes };
 }
@@ -146,6 +151,45 @@ async function signedIn(store = new MemoryStore()) {
   return context;
 }
 
+const tick = () => new Promise<void>((resolve) => { setTimeout(() => resolve(), 0); });
+
+test('account enters room after restore', async () => {
+  const { account, rooms } = await signedIn();
+  expect(rooms).toHaveLength(1);
+  expect(rooms[0].opened).toBe(1);
+  expect(account.room).toBe(rooms[0] as unknown as RoomSession);
+  await account.enterRoom();
+  expect(rooms).toHaveLength(1);
+});
+
+test('signing in opens the room straight away', async () => {
+  const { account, rooms } = setup();
+  await account.sendCode('alex@example.com');
+  await account.confirmCode('654321');
+  expect(rooms).toHaveLength(1);
+  expect(rooms[0].args).toMatchObject({ token: 'new-token', pairId: 'pair-1', partner });
+});
+
+test('unpairing moves you to a room of your own', async () => {
+  const { account, rooms, routes } = await signedIn();
+  routes['GET /v1/account'] = { status: 200, body: { user, partner: null, pairId: null, invitations: [] } };
+  await account.unpair();
+  await tick();
+  expect(rooms[0].closed).toBe(1);
+  expect(rooms[1].args).toMatchObject({ pairId: null, partner: null });
+  expect(account.room).toBe(rooms[1] as unknown as RoomSession);
+});
+
+test('a pair your partner ended moves you to a room of your own', async () => {
+  const { account, rooms, routes } = await signedIn();
+  routes['GET /v1/account'] = { status: 200, body: { user, partner: null, pairId: null, invitations: [] } };
+  rooms[0].onEnded?.();
+  await tick();
+  await tick();
+  expect(rooms[1].args).toMatchObject({ pairId: null, partner: null });
+  expect(account.room).toBe(rooms[1] as unknown as RoomSession);
+});
+
 test('enterRoom reuses one device ID across launches', async () => {
   const store = new MemoryStore();
   const first = await signedIn(store);
@@ -155,6 +199,25 @@ test('enterRoom reuses one device ID across launches', async () => {
   expect(first.rooms[0].args).toEqual({ token: 'saved-token', pairId: 'pair-1', me: user, partner, deviceId: 'generated-id-1' });
   expect(second.rooms[0].args.deviceId).toBe('generated-id-1');
   expect(first.rooms[0].opened).toBe(1);
+});
+
+test('enterRoom opens a room of your own before pairing, then moves to the shared room', async () => {
+  const single = { status: 200, body: { user, partner: null, pairId: null, invitations: [] } };
+  const store = new MemoryStore();
+  await store.write(sessionKey, 'saved-token');
+  const context = setup({ store, routes: { 'GET /v1/account': single } });
+  await context.account.restore();
+  await context.account.enterRoom();
+  expect(context.rooms[0].args).toMatchObject({ pairId: null, partner: null, me: user });
+  expect(context.rooms[0].opened).toBe(1);
+
+  context.routes['GET /v1/account'] = { status: 200, body: { user, partner, pairId: 'pair-1', invitations: [] } };
+  context.rooms[0].onPaired?.();
+  await new Promise<void>((resolve) => { setTimeout(() => resolve(), 0); });
+  await new Promise<void>((resolve) => { setTimeout(() => resolve(), 0); });
+  expect(context.rooms[0].closed).toBe(1);
+  expect(context.rooms[1].args).toMatchObject({ pairId: 'pair-1', partner });
+  expect(context.account.room).toBe(context.rooms[1] as unknown as RoomSession);
 });
 
 test('leaveRoom closes only after prepareToLeave succeeds', async () => {
@@ -182,4 +245,114 @@ test('signOut and deleteAccount close the room and remove the token', async () =
     expect(await store.read(sessionKey)).toBeNull();
     expect(requests.at(-1)?.method).toBe(action === 'signOut' ? 'POST' : 'DELETE');
   }
+});
+
+
+const offline = { status: 503, body: { error: 'The service is unavailable. Try again.' } };
+
+test('a launch with no connection keeps the saved sign-in and waits instead of asking for the email', async () => {
+  const store = new MemoryStore();
+  await store.write(sessionKey, 'saved-token');
+  const { account, routes, rooms } = setup({ store, routes: { 'GET /v1/account': offline } });
+  await account.restore();
+  expect(account.restoring).toBe(false);
+  expect(account.account).toBeNull();
+  expect(account.hasSession).toBe(true);
+  expect(account.error).toBe('The service is unavailable. Try again.');
+  expect(await store.read(sessionKey)).toBe('saved-token');
+
+  // The connection comes back: the account loads and the room opens by itself.
+  routes['GET /v1/account'] = { status: 200, body: { user, partner, pairId: 'pair-1', invitations: [] } };
+  await account.reconnect();
+  expect(account.account?.user.id).toBe('a');
+  expect(account.error).toBeNull();
+  expect(rooms).toHaveLength(1);
+  expect(rooms[0].opened).toBe(1);
+});
+
+test('reconnect stays quiet while offline and signs out only when the server ends the session', async () => {
+  const store = new MemoryStore();
+  await store.write(sessionKey, 'saved-token');
+  const { account, routes, requests } = setup({ store, routes: { 'GET /v1/account': offline } });
+  await account.restore();
+  await account.reconnect();
+  expect(account.hasSession).toBe(true);
+  expect(account.busy).toBe(false);
+  expect(await store.read(sessionKey)).toBe('saved-token');
+
+  routes['GET /v1/account'] = { status: 401, body: { error: 'Sign in to continue.' } };
+  await account.reconnect();
+  expect(account.hasSession).toBe(false);
+  expect(await store.read(sessionKey)).toBeNull();
+  expect(account.error).toBe('Your sign-in session ended. Enter your email to continue.');
+  const before = requests.length;
+  await account.reconnect();
+  expect(requests).toHaveLength(before);
+});
+
+test('forgetSession leaves a sign-in that cannot reach the server, without calling it', async () => {
+  const store = new MemoryStore();
+  await store.write(sessionKey, 'saved-token');
+  const { account, requests } = setup({ store, routes: { 'GET /v1/account': offline } });
+  await account.restore();
+  const before = requests.length;
+  await account.forgetSession();
+  expect(account.hasSession).toBe(false);
+  expect(account.error).toBeNull();
+  expect(await store.read(sessionKey)).toBeNull();
+  expect(requests).toHaveLength(before);
+});
+
+test('a store that cannot be read means sign in again, and one that cannot be written does not block signing in', async () => {
+  class BrokenStore extends MemoryStore {
+    async read(): Promise<string | null> { throw new Error('Keystore key was lost'); }
+    async write(): Promise<void> { throw new Error('Keystore unavailable'); }
+  }
+  const { account, requests } = setup({ store: new BrokenStore() });
+  await account.restore();
+  expect(account.restoring).toBe(false);
+  expect(account.hasSession).toBe(false);
+  expect(requests).toEqual([]);
+
+  await account.sendCode('alex@example.com');
+  expect(account.pendingEmail).toBe('alex@example.com');
+  await account.confirmCode('123456');
+  expect(account.error).toBeNull();
+  expect(account.account?.user.id).toBe('a');
+});
+
+test('the email a code was sent to survives closing the app for as long as the code lasts', async () => {
+  const store = new MemoryStore();
+  let clock = 1_000_000;
+  const first = setup({ store, now: () => clock });
+  await first.account.sendCode('alex@example.com');
+
+  // The app is killed while they read the code in their mail app.
+  clock += 4 * 60_000;
+  const reopened = setup({ store, now: () => clock });
+  await reopened.account.restore();
+  expect(reopened.account.pendingEmail).toBe('alex@example.com');
+  await reopened.account.confirmCode('123456');
+  expect(reopened.account.account?.user.id).toBe('a');
+  expect(reopened.account.pendingEmail).toBeNull();
+  expect([...store.values.keys()].some((key) => key.startsWith('pending:'))).toBe(false);
+});
+
+test('an old or changed email is not brought back', async () => {
+  const store = new MemoryStore();
+  let clock = 1_000_000;
+  const first = setup({ store, now: () => clock });
+  await first.account.sendCode('alex@example.com');
+  clock += 11 * 60_000;
+  const late = setup({ store, now: () => clock });
+  await late.account.restore();
+  expect(late.account.pendingEmail).toBeNull();
+
+  const again = setup({ store, now: () => clock });
+  await again.account.sendCode('alex@example.com');
+  again.account.changeEmail();
+  await tick();
+  const other = setup({ store, now: () => clock });
+  await other.account.restore();
+  expect(other.account.pendingEmail).toBeNull();
 });

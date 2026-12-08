@@ -1,6 +1,9 @@
-import { catalog } from './catalog';
-import { getPair, type AccountEnv } from './accounts';
-import { applyCommand, createRoom, presence, publicRoom, reconcilePresence, type Members, type PlayerFailure, type PlayerReport, type RoomCommand, type RoomState } from './room-state';
+import { getRoomAccess, type AccountEnv } from './accounts';
+import { enabledProviders } from './providers';
+import {
+  applyCommand, createRoom, normalized, presence, publicRoom, reconcilePresence,
+  type DeviceInfo, type Members, type PlayerReason, type PlayerReport, type RoomCommand, type RoomState,
+} from './room-state';
 
 type RoomEnv = AccountEnv & { APP_ENV?: string; TEST_MEDIA_ENABLED?: string };
 interface Connection {
@@ -8,6 +11,8 @@ interface Connection {
   sessionId: string;
   deviceId: string;
   instanceId: string;
+  // The address the app reached this server on, where the sample service lives.
+  origin: string;
   expiresAt: number;
   seenAt: number;
   rateStart: number;
@@ -21,17 +26,34 @@ function integer(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
 
+const shortText = (value: unknown, max: number): value is string => typeof value === 'string' && value.length <= max;
+
 function parseCommand(value: Record<string, unknown>): RoomCommand | null {
-  const { type, revision, itemId, shareId, generation, status, reason, positionMs, text } = value;
+  const { type, revision, shareId, generation, status, reason, positionMs, durationMs, text } = value;
   if ((type === 'shareStart' || type === 'pass' || type === 'return' || type === 'play' || type === 'pause') && integer(revision)) return { type, revision };
-  if (type === 'select' && integer(revision) && typeof itemId === 'string' && itemId.length <= 100) return { type, revision, itemId };
+  const platforms: readonly unknown[] = ['mac', 'android', 'ios'] satisfies DeviceInfo['platform'][];
+  const { platform, providers } = value;
+  if (type === 'hello' && platforms.includes(platform) && Array.isArray(providers) && providers.length <= 12 && providers.every((id) => shortText(id, 20))) {
+    return { type, platform: platform as DeviceInfo['platform'], providers: providers as string[] };
+  }
+  const { activity, provider } = value;
+  if (type === 'open' && integer(revision) && activity === 'watch' && shortText(provider, 20)) return { type, revision, activity, provider };
+  const { url, title } = value;
+  if (type === 'select' && integer(revision) && shortText(url, 2_000) && shortText(title, 300) && integer(positionMs)) {
+    return { type, revision, url, title, positionMs };
+  }
+  if (type === 'choose' && shortText(provider, 20) && shortText(url, 2_000) && shortText(title, 300) && integer(positionMs)) {
+    return { type, provider, url, title, positionMs };
+  }
   if (type === 'seek' && integer(revision) && integer(positionMs)) return { type, revision, positionMs };
   if ((type === 'shareLive' || type === 'shareStop' || type === 'shareStopped') && integer(shareId)) return { type, shareId };
+  if (type === 'shareHidden' && integer(shareId) && typeof value.hidden === 'boolean') return { type, shareId, hidden: value.hidden };
   if (type === 'chat' && typeof text === 'string' && text.length <= 500) return { type, text };
   const reports: readonly unknown[] = ['ready', 'buffering', 'blocked', 'ended'] satisfies PlayerReport[];
-  const failures: readonly unknown[] = ['region', 'subscription', 'edition', 'unavailable', 'playback'] satisfies PlayerFailure[];
-  if (type === 'player' && integer(generation) && integer(positionMs) && reports.includes(status) && (reason === undefined || failures.includes(reason))) {
-    return { type, generation, positionMs, status: status as PlayerReport, reason: reason as PlayerFailure | undefined };
+  const reasons: readonly unknown[] = ['region', 'subscription', 'edition', 'unavailable', 'playback', 'ad', 'signin'] satisfies PlayerReason[];
+  if (type === 'player' && integer(generation) && integer(positionMs) && reports.includes(status)
+    && (reason === undefined || reasons.includes(reason)) && (durationMs === undefined || integer(durationMs))) {
+    return { type, generation, positionMs, durationMs, status: status as PlayerReport, reason: reason as PlayerReason | undefined };
   }
   return null;
 }
@@ -46,8 +68,21 @@ function parseSignal(value: unknown) {
   return null;
 }
 
+// The room protocol the apps speak. Apps from before the services send no
+// version: they can't read this room, so they're told to update.
+export const roomProtocol = '2';
+const updateMessage = 'Update Couple Room to keep watching together.';
+
+type Attachment = Connection | { outdated: true } | null;
+
 function tag(socket: WebSocket): Connection | null {
-  return socket.deserializeAttachment() as Connection | null;
+  const attachment = socket.deserializeAttachment() as Attachment;
+  return attachment && 'userId' in attachment ? attachment : null;
+}
+
+function outdated(socket: WebSocket): boolean {
+  const attachment = socket.deserializeAttachment() as Attachment;
+  return attachment !== null && 'outdated' in attachment;
 }
 
 function event(socket: WebSocket, value: object) {
@@ -61,6 +96,7 @@ export class WatchRoom {
     void context.blockConcurrencyWhile(async () => {
       this.record = await context.storage.get<RoomRecord>('room') ?? this.record;
       if (this.record.room) {
+        this.record.room = normalized(this.record.room);
         await this.refreshPresence(Date.now());
       }
     });
@@ -114,7 +150,16 @@ export class WatchRoom {
   async fetch(request: Request): Promise<Response> {
     const path = new URL(request.url).pathname;
     if (path === '/revoke' && request.method === 'POST') {
-      const { sessionId, userId } = await request.json<{ sessionId?: string; userId?: string }>();
+      const { sessionId, userId, reason } = await request.json<{ sessionId?: string; userId?: string; reason?: string }>();
+      if (reason === 'paired') {
+        // A room of your own closes when you pair; the app reopens the shared
+        // room. It stays usable in case the pair later ends.
+        this.record.room = null;
+        for (const socket of this.context.getWebSockets()) socket.close(4004, 'Paired');
+        await this.context.storage.deleteAlarm();
+        await this.persist();
+        return new Response(null, { status: 204 });
+      }
       if (!sessionId) {
         this.record.closed = true;
         this.record.room = null;
@@ -159,9 +204,19 @@ export class WatchRoom {
     const instanceId = request.headers.get('x-room-instance')!;
     const expiresAt = Number(request.headers.get('x-room-expiry'));
     const members = JSON.parse(request.headers.get('x-room-members')!) as Members;
+    const origin = request.headers.get('x-room-origin') ?? '';
     const now = Date.now();
     if (expiresAt <= now || (this.record.revoked[sessionId] ?? 0) > now || !members.some(({ id }) => id === userId)) {
       return Response.json({ error: 'Room access expired.' }, { status: 403 });
+    }
+    if (request.headers.get('x-room-protocol') !== roomProtocol) {
+      // An old app keeps this socket open, sees why it can't join, and
+      // doesn't take over or count as being in the room.
+      const sockets = new WebSocketPair();
+      this.context.acceptWebSocket(sockets[1], ['outdated']);
+      sockets[1].serializeAttachment({ outdated: true });
+      event(sockets[1], { type: 'error', error: updateMessage });
+      return new Response(null, { status: 101, webSocket: sockets[0] });
     }
     this.record.pairId = pairId;
     this.record.room ??= createRoom(members, now);
@@ -173,7 +228,10 @@ export class WatchRoom {
     if (old) {
       const sharePending = this.record.room.leaderId === userId && this.record.room.share.ownerInstance && !this.record.room.share.acknowledged.includes(userId);
       const ownsShare = sharePending && this.record.room.share.ownerInstance === instanceId;
-      if (sharePending && !ownsShare && tag(old)?.instanceId === this.record.room.share.ownerInstance) {
+      // The same device reconnecting is the app restarting: its old capture
+      // went with it, and dropping the old connection counts as stopping it.
+      const sameDevice = tag(old)?.deviceId === deviceId;
+      if (sharePending && !ownsShare && !sameDevice && tag(old)?.instanceId === this.record.room.share.ownerInstance) {
         return Response.json({ error: 'Stop sharing on the original device before switching.', code: 'share-active' }, { status: 409 });
       }
       if (tag(old)?.deviceId !== deviceId && request.headers.get('x-room-takeover') !== '1' && !ownsShare) {
@@ -185,7 +243,7 @@ export class WatchRoom {
     const sockets = new WebSocketPair();
     const server = sockets[1];
     this.context.acceptWebSocket(server, [userId]);
-    server.serializeAttachment({ userId, sessionId, deviceId, instanceId, expiresAt, seenAt: now, rateStart: now, messages: 0, lastRelay: 0 } satisfies Connection);
+    server.serializeAttachment({ userId, sessionId, deviceId, instanceId, origin, expiresAt, seenAt: now, rateStart: now, messages: 0, lastRelay: 0 } satisfies Connection);
     this.record.room = presence(this.record.room, userId, true, now);
     await this.persist();
     await this.scheduleLeaseCheck();
@@ -195,6 +253,13 @@ export class WatchRoom {
 
   async webSocketMessage(socket: WebSocket, payload: string | ArrayBuffer) {
     const now = Date.now();
+    if (outdated(socket)) {
+      if (typeof payload === 'string' && payload.length <= 200 && /"type"\s*:\s*"ping"/.test(payload)) {
+        const at = (JSON.parse(payload) as { at?: unknown }).at;
+        if (typeof at === 'number' && Number.isFinite(at)) event(socket, { type: 'pong', at, serverTime: now });
+      }
+      return;
+    }
     const details = this.live(socket, now);
     if (!details || this.record.closed) {
       socket.close(4003, 'Room access expired');
@@ -241,7 +306,7 @@ export class WatchRoom {
     }
     const command = parseCommand(object);
     if (!command) return;
-    const decision = applyCommand(room, details.userId, command, now, catalog(this.env), details.instanceId);
+    const decision = applyCommand(room, details.userId, command, now, enabledProviders(this.env), details.origin ?? '', details.instanceId);
     if (decision.error) event(socket, { type: 'error', error: decision.error });
     if (decision.state === room) return;
     this.record.room = decision.state;
@@ -283,9 +348,10 @@ export class WatchRoom {
         await this.remove(socket);
         continue;
       }
-      const pair = await getPair(this.env, connection.userId, connection.sessionId);
-      if (pair?.id !== this.record.pairId && socket.readyState === WebSocket.OPEN) {
-        socket.close(4003, 'Pair ended');
+      const access = await getRoomAccess(this.env, connection.userId, connection.sessionId);
+      if (access?.id !== this.record.pairId && socket.readyState === WebSocket.OPEN) {
+        if (access && !access.solo) socket.close(4004, 'Paired');
+        else socket.close(4003, 'Pair ended');
         await this.remove(socket);
         continue;
       }

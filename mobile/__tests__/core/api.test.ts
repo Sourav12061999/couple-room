@@ -46,9 +46,9 @@ test('api surfaces the service error text', async () => {
     .rejects.toEqual(new ServiceError('The service is unavailable. Try again.'));
 });
 
-test('roomSocketUrl uses wss for https, ws for http, and adds takeover=1 only when asked', () => {
+test('roomSocketUrl names the room protocol, uses wss for https, ws for http, and adds takeover=1 only when asked', () => {
   expect(new WatchApi('https://rooms.example').roomSocketUrl('device-1234', 'instance-1234', false))
-    .toBe('wss://rooms.example/v1/room?deviceId=device-1234&instanceId=instance-1234');
+    .toBe('wss://rooms.example/v1/room?v=2&deviceId=device-1234&instanceId=instance-1234');
   expect(new WatchApi('http://localhost:8787').roomSocketUrl('device-1234', 'instance-1234', true))
-    .toBe('ws://localhost:8787/v1/room?deviceId=device-1234&instanceId=instance-1234&takeover=1');
+    .toBe('ws://localhost:8787/v1/room?v=2&deviceId=device-1234&instanceId=instance-1234&takeover=1');
 });

@@ -14,6 +14,7 @@ final class RoomVideoFrames: @unchecked Sendable {
     private let capturer: LKRTCVideoCapturer
     private let lock = NSLock()
     private var forwarding = false
+    private var hidden = false
     private var lastTimestamp: Int64?
 
     static let frameRate: Int32 = 12
@@ -27,9 +28,14 @@ final class RoomVideoFrames: @unchecked Sendable {
         lock.withLock { self.forwarding = forwarding }
     }
 
+    /// While the chooser signs in, nothing is sent; the share stays up.
+    func setHidden(_ hidden: Bool) {
+        lock.withLock { self.hidden = hidden }
+    }
+
     func send(_ sample: CMSampleBuffer, rotation: LKRTCVideoRotation = ._0) {
         lock.withLock {
-            guard forwarding, let pixelBuffer = sample.imageBuffer else { return }
+            guard forwarding, !hidden, let pixelBuffer = sample.imageBuffer else { return }
             let timestamp = sample.presentationTimeStamp
             guard timestamp.isNumeric else { return }
             let nanoseconds = timestamp.convertScale(1_000_000_000, method: .default).value
@@ -64,9 +70,15 @@ final class RoomVisualCapture: NSObject, RoomScreenCapture, SCStreamOutput, SCSt
     private let frames: RoomVideoFrames
     private let onEnded: (String?) -> Void
     private var stream: SCStream?
+    private var filter: SCContentFilter?
+    /// The browsing area, in the window's points from its top-left corner.
+    /// Nil captures the whole window.
+    private var sourceRect: CGRect?
+    private var updating: Task<Void, Never>?
 
-    init(windowNumber: Int, frames: RoomVideoFrames, onEnded: @escaping (String?) -> Void) {
+    init(windowNumber: Int, sourceRect: CGRect?, frames: RoomVideoFrames, onEnded: @escaping (String?) -> Void) {
         self.windowNumber = windowNumber
+        self.sourceRect = sourceRect
         self.frames = frames
         self.onEnded = onEnded
     }
@@ -78,23 +90,9 @@ final class RoomVisualCapture: NSObject, RoomScreenCapture, SCStreamOutput, SCSt
         }) else { throw RoomMediaError.windowUnavailable }
 
         let filter = SCContentFilter(desktopIndependentWindow: window)
-        let pixelsPerPoint = Double(filter.pointPixelScale)
-        let size = RoomVideoFrames.videoSize(
-            width: filter.contentRect.width * pixelsPerPoint, height: filter.contentRect.height * pixelsPerPoint
-        )
-        let configuration = SCStreamConfiguration()
-        configuration.width = size.width
-        configuration.height = size.height
-        configuration.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
-        configuration.minimumFrameInterval = CMTime(value: 1, timescale: RoomVideoFrames.frameRate)
-        configuration.capturesAudio = false
-        configuration.showsCursor = false
-        if #available(macOS 15, *) {
-            configuration.captureMicrophone = false
-        }
-
-        let stream = SCStream(filter: filter, configuration: configuration, delegate: self)
+        let stream = SCStream(filter: filter, configuration: configuration(for: filter), delegate: self)
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: DispatchQueue(label: "room.browsing-video"))
+        self.filter = filter
         self.stream = stream
         do {
             try await stream.startCapture()
@@ -104,8 +102,46 @@ final class RoomVisualCapture: NSObject, RoomScreenCapture, SCStreamOutput, SCSt
         }
     }
 
+    /// Crops the capture to the browsing area as it moves and resizes.
+    /// Changes made while an update is under way are applied after it.
+    func setSourceRect(_ rect: CGRect?) {
+        guard rect != sourceRect else { return }
+        sourceRect = rect
+        guard updating == nil else { return }
+        updating = Task { [weak self] in
+            while !Task.isCancelled, let self, let stream = self.stream, let filter = self.filter {
+                let applied = self.sourceRect
+                try? await stream.updateConfiguration(self.configuration(for: filter))
+                if self.sourceRect == applied { break }
+            }
+            self?.updating = nil
+        }
+    }
+
+    private func configuration(for filter: SCContentFilter) -> SCStreamConfiguration {
+        let pixelsPerPoint = Double(filter.pointPixelScale)
+        let configuration = SCStreamConfiguration()
+        var area = filter.contentRect.size
+        if let crop = sourceRect, crop.width >= 32, crop.height >= 32, crop.minX >= 0, crop.minY >= 0 {
+            configuration.sourceRect = crop
+            area = crop.size
+        }
+        let size = RoomVideoFrames.videoSize(width: area.width * pixelsPerPoint, height: area.height * pixelsPerPoint)
+        configuration.width = size.width
+        configuration.height = size.height
+        configuration.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+        configuration.minimumFrameInterval = CMTime(value: 1, timescale: RoomVideoFrames.frameRate)
+        configuration.capturesAudio = false
+        configuration.showsCursor = false
+        if #available(macOS 15, *) {
+            configuration.captureMicrophone = false
+        }
+        return configuration
+    }
+
     func stop() async throws {
         guard let stream else { return }
+        updating?.cancel()
         do {
             try await stream.stopCapture()
         } catch {

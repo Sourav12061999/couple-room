@@ -1,0 +1,28 @@
+<!doctype html>
+<html><head><title>Netflix</title></head>
+<body style="margin:0;background:#000">
+<video id="v" src="/clip.webm" autoplay muted playsinline style="width:640px;height:360px"></video>
+<script>
+  // A stand-in for Netflix's player API. Netflix fails when a page writes
+  // currentTime directly, so the fixture counts those writes.
+  const video = document.getElementById('v');
+  window.__seeks = [];
+  window.__directWrites = 0;
+  const descriptor = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'currentTime');
+  Object.defineProperty(video, 'currentTime', {
+    get() { return descriptor.get.call(this); },
+    set(value) { window.__directWrites += 1; descriptor.set.call(this, value); },
+  });
+  const player = {
+    seek(ms) { window.__seeks.push(ms); descriptor.set.call(video, ms / 1000); },
+    play() { return video.play(); },
+    pause() { video.pause(); },
+    getCurrentTime() { return descriptor.get.call(video) * 1000; },
+  };
+  const videoPlayer = {
+    getAllPlayerSessionIds: () => ['motion-billboard-1', 'watch-1'],
+    getVideoPlayerBySessionId: (id) => id === 'watch-1' ? player : null,
+  };
+  window.netflix = { appContext: { state: { playerApp: { getAPI: () => ({ videoPlayer }) } } } };
+</script>
+</body></html>

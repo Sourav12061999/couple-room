@@ -1,261 +1,206 @@
 import React, { useEffect, useState } from 'react';
-import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
-import { RTCView } from 'react-native-webrtc';
-import { displayName, playerDescription, type RoomUser, type ShareState } from '../core/protocol.ts';
+import { ActivityIndicator, BackHandler, StatusBar, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
+import type { AccountStore } from '../core/account-store.ts';
+import { firstName, type Account } from '../core/protocol.ts';
+import { providerById, type ProviderConfig } from '../core/providers.ts';
 import type { RoomSession } from '../core/room-session.ts';
+import { CoupleWebView } from '../native/CoupleWebView.tsx';
 import type { WebRtcMedia } from '../native/webrtc-media.ts';
-import { RoomVideo, type NativeVideoAdapter } from '../native/video.tsx';
 import { ChatPanel } from './ChatPanel.tsx';
-import { Button, Notice, Panel } from './components.tsx';
+import { Rings } from './components.tsx';
+import { LobbyScreen } from './LobbyScreen.tsx';
 import { PlaybackControls } from './PlaybackControls.tsx';
-import { colors, readableTime, text, title } from './theme.ts';
+import { RoomBar, RoomNotices } from './RoomParts.tsx';
+import { PartnerChoosing, ServiceBar, ServiceHint } from './ServiceStage.tsx';
+import { SignInSheet } from './SignInSheet.tsx';
+import { TitlesScreen } from './TitlesScreen.tsx';
+import { colors, text } from './theme.ts';
 import { useObservable } from './useObservable.ts';
+import { FilmVeil, OpeningMoment, WatchBanner } from './WatchStage.tsx';
 
-// Copies WatchRoomView in apple/Sources/WatchRoomView.swift. On Android the
-// lead's share captures this screen, so the catalog stays inside the app.
-export function RoomScreen({ room, video, media, onLeave }: {
+const checkEveryMs = 8_000;
+const sideChatWidth = 980;
+
+// The room, routed by phase: the lobby, choosing on a service, the moment
+// the share closes, and the film. Mirrors WatchRoomView in
+// apple/Sources/WatchRoomView.swift.
+//
+// The person's in-app browser has one fixed place in the tree (the stage),
+// whatever the phase, so the chooser's page carries on from browsing into
+// the film without reloading. It is keyed on the browser's session, which
+// changes with the service.
+export function RoomScreen({ room, media, apiBase, store, account }: {
   room: RoomSession;
-  video: NativeVideoAdapter;
   media: WebRtcMedia;
-  onLeave: () => void;
+  apiBase: string;
+  store?: AccountStore;
+  account?: Account | null;
 }) {
   useObservable(room);
-  useObservable(media);
-  const [showChat, setShowChat] = useState(false);
+  useObservable(room.browser);
+  const browser = room.browser;
+  const [chatOpen, setChatOpen] = useState(false);
+  const [fullScreen, setFullScreen] = useState(false);
+  // The cards, opened from the lobby.
+  const [picking, setPicking] = useState(false);
+  // What the chooser just asked for, while their share closes.
+  const [leaving, setLeaving] = useState<'return' | 'pass' | null>(null);
+  // The private sign-in browser outlives the lobby, so it stays open if the
+  // room moves on while you sign in.
+  const [signingIn, setSigningIn] = useState<ProviderConfig | null>(null);
   const { width } = useWindowDimensions();
-  const sideChat = width > 980 && showChat;
   const snapshot = room.snapshot;
+  const phase = snapshot?.phase ?? null;
+  const lead = room.isLead;
+  const partner = room.partner;
+  const chatting = chatOpen && partner !== null;
+  const sideChat = chatting && width >= sideChatWidth;
+  const toggleChat = () => setChatOpen((open) => !open);
 
-  const mainColumn = (
-    <View style={styles.main}>
-      <Stage room={room} video={video} media={media} />
-      <Seats room={room} />
-      {snapshot && snapshot.phase === 'playback' && snapshot.item ? (
-        <PlaybackControls room={room} snapshot={snapshot} item={snapshot.item} />
-      ) : null}
-      {room.error ? <Notice message={room.error} /> : null}
-      {room.mediaNeedsReconnect ? <Button title="Reconnect live media" onPress={() => room.reconnectMedia()} style={styles.start} /> : null}
-      {!room.connected ? (
-        <View style={styles.row}>
-          <Button title="Reconnect" onPress={() => room.open()} />
-          <Button title="Use this device" onPress={() => { room.close(); room.open(true); }} />
-        </View>
-      ) : null}
-    </View>
+  // In a room of your own, keep an eye out for invitations and acceptance.
+  useEffect(() => {
+    if (!store || !room.solo) return;
+    const timer = setInterval(() => { void store.refreshQuietly(); }, checkEveryMs);
+    return () => clearInterval(timer);
+  }, [store, room]);
+
+  useEffect(() => { if (phase !== 'playback') setFullScreen(false); }, [phase]);
+  useEffect(() => { if (phase !== 'lobby') setPicking(false); }, [phase]);
+  // The private sign-in sheet is never part of a share.
+  useEffect(() => { room.setPrivateBrowsing(signingIn !== null); }, [room, signingIn]);
+  useEffect(() => { if (phase !== 'closingShare') setLeaving(null); }, [phase, lead]);
+
+  // Android's back button: the page's history first, then out of full
+  // screen or chat.
+  useEffect(() => {
+    const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (phase === 'browsing' && lead && browser.canGoBack) {
+        browser.goBack();
+        return true;
+      }
+      if (fullScreen) {
+        setFullScreen(false);
+        return true;
+      }
+      if (picking) {
+        setPicking(false);
+        return true;
+      }
+      if (chatting && !sideChat) {
+        setChatOpen(false);
+        return true;
+      }
+      return false;
+    });
+    return () => subscription.remove();
+  }, [phase, lead, browser, fullScreen, picking, chatting, sideChat]);
+
+  const names = partner ? `${firstName(room.me)} & ${firstName(partner)}` : 'Your room';
+  const bar = (title: string, subtitle: string | null) => (
+    <RoomBar room={room} title={title} subtitle={subtitle} chatOpen={chatting} onChat={toggleChat} />
   );
 
-  return (
-    <ScrollView contentContainerStyle={[styles.scroll, { paddingHorizontal: width > 800 ? 32 : 18 }]} keyboardShouldPersistTaps="handled">
-      <View style={styles.page}>
-        <View style={styles.header}>
-          <View style={styles.heading}>
-            <Text style={title(34)} accessibilityRole="header">{snapshot?.item?.title ?? 'Your watch room'}</Text>
-            <Text style={text(15, colors.lavender)} accessibilityLiveRegion="polite">{room.status}</Text>
+  let top: React.ReactNode = null;
+  let banner: React.ReactNode = null;
+  let overlay: React.ReactNode = null;
+  let bottom: React.ReactNode = null;
+  let notices = true;
+  switch (phase) {
+    case null:
+      top = bar(names, room.status);
+      if (!browser.provider) {
+        overlay = (
+          <View style={styles.curtain}>
+            <Rings size={30} />
+            <Text style={text(16, colors.mauve)} accessibilityLiveRegion="polite">{room.status}</Text>
+            <ActivityIndicator color={colors.blush} />
           </View>
-          <View style={styles.row}>
-            <Button title={room.microphone ? 'Mute mic' : 'Turn on mic'} onPress={() => room.toggleMicrophone()} disabled={!room.partnerOnline} />
-            <Button title={showChat ? 'Close chat' : 'Chat'} onPress={() => setShowChat(!showChat)} />
-            <Button title="Leave" onPress={onLeave} />
-          </View>
+        );
+      }
+      break;
+    case 'lobby':
+      notices = false;
+      overlay = (
+        <View style={StyleSheet.absoluteFill}>
+          {picking ? (
+            <TitlesScreen room={room} onBack={() => setPicking(false)} />
+          ) : (
+            <LobbyScreen room={room} store={store} account={account} chatOpen={chatting} onChat={toggleChat} onSignIn={setSigningIn} onPick={() => setPicking(true)} />
+          )}
         </View>
-        {sideChat ? (
-          <View style={styles.split}>
-            {mainColumn}
-            <View style={styles.side}><ChatPanel room={room} /></View>
-          </View>
-        ) : (
-          <>
-            {mainColumn}
-            {showChat ? <ChatPanel room={room} /> : null}
-          </>
-        )}
-      </View>
-    </ScrollView>
-  );
-}
-
-function Stage({ room, video, media }: { room: RoomSession; video: NativeVideoAdapter; media: WebRtcMedia }) {
-  const snapshot = room.snapshot;
-  if (!snapshot) {
-    return (
-      <Panel style={styles.placeholder}>
-        <ActivityIndicator color={colors.lilac} />
-        <Text style={text(16, colors.lavender)}>Connecting to your room</Text>
-      </Panel>
-    );
-  }
-  const partnerName = displayName(room.partner);
-  switch (snapshot.phase) {
-    case 'playback':
-      return <RoomVideo adapter={video} label="Your video" />;
-    case 'closingShare':
-      return (
-        <Panel style={styles.placeholder}>
-          <ActivityIndicator color={colors.lilac} />
-          <Text style={title(25)}>Stopping screen share</Text>
-          {room.isLead && !room.ownsShare && !snapshot.share.acknowledged.includes(room.me.id) ? (
-            <Notice message="Stop sharing on the device that started the share." />
-          ) : null}
-          {room.error && room.ownsShare ? (
-            <>
-              <Notice message={room.error} />
-              <Button title="Retry stopping share" onPress={() => room.stopSharing()} />
-            </>
-          ) : null}
-        </Panel>
       );
-    default:
-      if (room.isLead) return <DiscoveryStage room={room} share={snapshot.share} />;
-      if (snapshot.share.status === 'live') {
-        return (
-          <RemoteShare
-            key={`${snapshot.mediaGeneration}:${snapshot.share.id}`}
-            media={media}
-            label={`${partnerName}’s shared browsing screen`}
+      break;
+    case 'browsing':
+      if (lead) {
+        top = <ServiceBar room={room} chatOpen={chatting} onChat={toggleChat} onLeave={setLeaving} />;
+        bottom = <ServiceHint room={room} />;
+      } else {
+        top = bar(names, null);
+        overlay = <PartnerChoosing room={room} media={media} />;
+      }
+      break;
+    case 'closingShare':
+      top = bar(names, null);
+      overlay = <OpeningMoment room={room} leaving={leaving} />;
+      break;
+    case 'playback': {
+      const item = snapshot?.item;
+      const service = providerById(item?.provider)?.name ?? room.serviceName;
+      top = fullScreen ? null : bar(item?.title || service, `On ${service}`);
+      banner = <WatchBanner room={room} />;
+      overlay = <FilmVeil room={room} />;
+      if (snapshot && item) {
+        bottom = (
+          <PlaybackControls
+            room={room}
+            snapshot={snapshot}
+            item={item}
+            fullScreen={fullScreen}
+            onFullScreen={() => setFullScreen((full) => !full)}
           />
         );
       }
-      return (
-        <Panel style={styles.placeholder}>
-          <ScreenGlyph />
-          <Text style={[title(25), styles.center]}>
-            {snapshot.share.status === 'starting' ? 'Connecting screen share' : `${partnerName} is choosing a video`}
-          </Text>
-        </Panel>
-      );
+      break;
+    }
   }
-}
 
-function RemoteShare({ media, label }: { media: WebRtcMedia; label: string }) {
-  useObservable(media);
-  useEffect(() => {
-    media.attachRemoteVideo();
-    return () => media.detachRemoteVideo();
-  }, [media]);
   return (
-    <View style={styles.frame} accessible accessibilityLabel={label}>
-      {media.remoteStreamUrl ? (
-        <RTCView streamURL={media.remoteStreamUrl} objectFit="contain" style={StyleSheet.absoluteFill} />
-      ) : (
-        <ActivityIndicator color={colors.lilac} style={styles.frameSpinner} />
-      )}
-    </View>
-  );
-}
-
-function DiscoveryStage({ room, share }: { room: RoomSession; share: ShareState }) {
-  const catalog = room.catalog;
-  return (
-    <Panel style={styles.discovery}>
-      <View style={styles.discoveryHeader}>
-        <View style={styles.heading}>
-          <Text style={title(26)}>Choose a video</Text>
-          {share.status !== 'off' ? (
-            <Text style={text(14, colors.amber)}>{share.status === 'live' ? 'Your screen is live' : 'Starting screen share'}</Text>
-          ) : null}
-        </View>
-        <View style={styles.row}>
-          {share.status === 'off' ? (
-            <>
-              <Button title="Share screen" primary onPress={() => room.startSharing()} disabled={!room.partnerOnline} />
-              <Button title="Pass control" onPress={() => room.command('pass')} disabled={!room.partnerOnline} />
-            </>
-          ) : (
-            <Button title="Stop sharing" onPress={() => room.stopSharing()} />
-          )}
-        </View>
-      </View>
-      {catalog ? (
-        <>
-          {catalog.items.map((item) => (
-            <Pressable
-              key={item.id}
-              accessibilityRole="button"
-              accessibilityLabel={`${item.title}, test video, ${readableTime(item.durationMs)}`}
-              accessibilityHint="Loads this video on both devices"
-              onPress={() => room.choose(item)}
-              style={({ pressed }) => [styles.item, { opacity: pressed ? 0.82 : 1 }]}
-            >
-              <View style={styles.thumbnail}><View style={styles.play} /></View>
-              <View style={styles.heading}>
-                <Text style={title(22)}>{item.title}</Text>
-                <Text style={text(14, colors.lavender)}>Test video · {readableTime(item.durationMs)}</Text>
+    <View style={styles.room}>
+      <StatusBar hidden={fullScreen} />
+      <View style={styles.body}>
+        <View style={styles.main}>
+          {top}
+          {notices ? <RoomNotices room={room} /> : null}
+          {banner}
+          <View style={styles.stage}>
+            {browser.provider ? <CoupleWebView key={`web-${browser.session}`} browser={browser} /> : null}
+            {overlay}
+            {chatting && !sideChat ? (
+              <View style={styles.dock}>
+                <ChatPanel room={room} onClose={() => setChatOpen(false)} style={styles.docked} />
               </View>
-              <Text style={text(18, colors.lilac)} aria-hidden>→</Text>
-            </Pressable>
-          ))}
-          {catalog.providers.map((provider) => (
-            <View key={provider.id} style={styles.provider}>
-              <Text style={text(15)}>{provider.name}</Text>
-              {provider.status === 'approval-required' ? (
-                <Text style={text(13, colors.lavender)}>Awaiting provider access</Text>
-              ) : null}
-            </View>
-          ))}
-        </>
-      ) : (
-        <Button title="Load videos" onPress={() => room.refreshCatalog()} style={styles.start} />
-      )}
-    </Panel>
-  );
-}
-
-function Seats({ room }: { room: RoomSession }) {
-  const item = room.snapshot?.item;
-  const time = readableTime(room.playback.displayMs);
-  return (
-    <Panel style={styles.seats}>
-      <Seat room={room} user={room.me} own />
-      {item ? (
-        <Text style={[title(24), styles.digits]} accessibilityLabel={`Shared time ${time}`}>{time}</Text>
-      ) : (
-        <View style={styles.link} aria-hidden />
-      )}
-      <Seat room={room} user={room.partner} own={false} />
-    </Panel>
-  );
-}
-
-function Seat({ room, user, own }: { room: RoomSession; user: RoomUser; own: boolean }) {
-  const player = room.snapshot?.players[user.id];
-  const warn = player?.status === 'buffering' || player?.status === 'blocked';
-  const align = own ? 'flex-start' : 'flex-end';
-  return (
-    <View style={[styles.seat, { alignItems: align }]} accessible>
-      <Text style={[text(16), styles.seatName]} numberOfLines={1}>{own ? 'You' : displayName(user)}</Text>
-      <Text style={text(13, warn ? colors.amber : colors.lavender)}>{playerDescription(player)}</Text>
+            ) : null}
+          </View>
+          {bottom}
+        </View>
+        {sideChat ? (
+          <View style={styles.side}>
+            <ChatPanel room={room} onClose={() => setChatOpen(false)} />
+          </View>
+        ) : null}
+      </View>
+      {signingIn ? <SignInSheet provider={signingIn} apiBase={apiBase} onDone={() => setSigningIn(null)} /> : null}
     </View>
   );
-}
-
-function ScreenGlyph() {
-  return <View style={styles.glyph} aria-hidden />;
 }
 
 const styles = StyleSheet.create({
-  scroll: { paddingVertical: 22 },
-  page: { width: '100%', maxWidth: 1280, alignSelf: 'center', gap: 18 },
-  header: { gap: 12 },
-  heading: { flex: 1, gap: 4 },
-  row: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
-  split: { flexDirection: 'row', alignItems: 'flex-start', gap: 18 },
-  side: { width: 290 },
-  main: { flex: 1, gap: 12 },
-  start: { alignSelf: 'flex-start' },
-  center: { textAlign: 'center' },
-  placeholder: { padding: 24, minHeight: 225, alignItems: 'center', justifyContent: 'center', gap: 12 },
-  frame: { width: '100%', aspectRatio: 16 / 9, backgroundColor: '#000', borderRadius: 18, overflow: 'hidden' },
-  frameSpinner: { flex: 1 },
-  discovery: { padding: 18, gap: 15 },
-  discoveryHeader: { gap: 10 },
-  item: { flexDirection: 'row', alignItems: 'center', gap: 14, padding: 10, borderRadius: 18, backgroundColor: colors.panel, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.line },
-  thumbnail: { width: 78, height: 52, borderRadius: 9, backgroundColor: colors.ink, alignItems: 'center', justifyContent: 'center' },
-  play: { width: 0, height: 0, marginLeft: 4, borderTopWidth: 9, borderBottomWidth: 9, borderLeftWidth: 15, borderTopColor: 'transparent', borderBottomColor: 'transparent', borderLeftColor: colors.lilac },
-  provider: { flexDirection: 'row', justifyContent: 'space-between', paddingHorizontal: 2 },
-  seats: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingVertical: 11, paddingHorizontal: 13 },
-  seat: { flex: 1, gap: 3 },
-  seatName: { fontWeight: '600' },
-  digits: { fontVariant: ['tabular-nums'] },
-  link: { width: 18, height: 1.5, backgroundColor: colors.lavender },
-  glyph: { width: 34, height: 24, borderRadius: 5, borderWidth: 1.5, borderColor: colors.cream },
+  room: { flex: 1 },
+  body: { flex: 1, flexDirection: 'row' },
+  main: { flex: 1, minWidth: 0 },
+  stage: { flex: 1, overflow: 'hidden' },
+  curtain: { position: 'absolute', top: 0, right: 0, bottom: 0, left: 0, alignItems: 'center', justifyContent: 'center', gap: 16 },
+  dock: { position: 'absolute', left: 0, right: 0, bottom: 0, maxHeight: '62%', padding: 10 },
+  docked: { flexShrink: 1, backgroundColor: 'rgba(29, 19, 34, 0.97)', boxShadow: '0 -10px 40px rgba(18, 11, 22, 0.6)' },
+  side: { width: 340, padding: 12, borderLeftWidth: StyleSheet.hairlineWidth, borderLeftColor: colors.line },
 });

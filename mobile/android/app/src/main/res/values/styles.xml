@@ -1,9 +1,9 @@
 <resources>
 
-    <!-- The app is always dark: ink window background, no white flash at launch. -->
+    <!-- The app is always dark: a velvet window background, no white flash at launch. -->
     <style name="AppTheme" parent="Theme.AppCompat.NoActionBar">
         <item name="android:editTextBackground">@drawable/rn_edit_text_material</item>
-        <item name="android:windowBackground">@color/ink</item>
+        <item name="android:windowBackground">@color/night</item>
     </style>
 
 </resources>

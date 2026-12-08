@@ -1,40 +1,58 @@
-import { StyleSheet } from 'react-native';
-
-// Mirrors apple/Sources/RoomTheme.swift. Fonts load from android/app/src/main/assets/fonts.
+// The private-screening look, shared with apple/Sources/RoomTheme.swift and
+// the download site: a velvet room, one glowing screen, two seats. Blush
+// marks your own actions; marquee gold appears only when you're together.
+// Fonts load from android/app/src/main/assets/fonts by file name.
 export const colors = {
-  ink: '#171827',
-  slate: '#252741',
-  cream: '#F8F0E8',
-  lavender: '#BDB9D4',
-  lilac: '#DCC6FF',
-  amber: '#F5BE78',
-  line: 'rgba(255, 255, 255, 0.12)',
-  panel: 'rgba(37, 39, 65, 0.56)',
-  field: 'rgba(23, 24, 39, 0.9)',
-  bubble: 'rgba(23, 24, 39, 0.62)',
+  night: '#120B16',
+  velvet: '#1D1322',
+  curtain: '#3B2236',
+  plush: '#2A1C31',
+  blush: '#F4A6A0',
+  marquee: '#E9C98F',
+  moonlight: '#F5EDE3',
+  mauve: '#BBAEB8',
+  ember: '#FF9C93',
+  line: 'rgba(244, 166, 160, 0.16)',
+  surface: 'rgba(42, 28, 49, 0.42)',
+  field: 'rgba(18, 11, 22, 0.55)',
+  bubbleMine: 'rgba(244, 166, 160, 0.16)',
+  bubbleTheirs: 'rgba(233, 201, 143, 0.12)',
 };
 
 export const fonts = {
-  title: 'BricolageGrotesque',
-  text: 'AtkinsonHyperlegibleNext',
+  display: 'CormorantGaramond-SemiBoldItalic',
+  text: 'Jost-Regular',
+  medium: 'Jost-Medium',
+  semibold: 'Jost-SemiBold',
 };
 
-export const backdrop = `radial-gradient(circle at 0% 0%, ${colors.slate} 0%, rgba(23, 24, 39, 0) 70%)`;
+// The house lights are down; the screen's glow falls from the top.
+export const backdrop = `radial-gradient(ellipse at 50% -10%, ${colors.curtain} 0%, rgba(29, 19, 34, 0) 62%)`;
 
-export const type = StyleSheet.create({
-  text: { fontFamily: fonts.text, fontSize: 16, color: colors.cream },
-  muted: { fontFamily: fonts.text, fontSize: 16, color: colors.lavender },
-});
-
-export function title(size: number) {
-  return { fontFamily: fonts.title, fontSize: size, lineHeight: Math.round(size * 1.12), color: colors.cream } as const;
+export function display(size: number, color: string = colors.moonlight) {
+  return { fontFamily: fonts.display, fontSize: size, lineHeight: Math.round(size * 1.08), color } as const;
 }
 
-export function text(size = 16, color: string = colors.cream) {
-  return { fontFamily: fonts.text, fontSize: size, color } as const;
+export function text(size = 16, color: string = colors.moonlight, weight: 'regular' | 'medium' | 'semibold' = 'regular') {
+  const fontFamily = weight === 'semibold' ? fonts.semibold : weight === 'medium' ? fonts.medium : fonts.text;
+  return { fontFamily, fontSize: size, lineHeight: Math.round(size * 1.4), color } as const;
 }
 
 export function readableTime(ms: number): string {
   const count = Math.floor(Math.max(0, ms) / 1_000);
-  return `${Math.floor(count / 60)}:${String(count % 60).padStart(2, '0')}`;
+  const hours = Math.floor(count / 3_600);
+  const minutes = Math.floor((count % 3_600) / 60);
+  const seconds = String(count % 60).padStart(2, '0');
+  return hours > 0 ? `${hours}:${String(minutes).padStart(2, '0')}:${seconds}` : `${minutes}:${seconds}`;
+}
+
+// A colour from the palette (or a service accent) at the given opacity.
+export function alpha(hex: string, opacity: number): string {
+  const value = hex.replace('#', '');
+  const channel = (index: number) => parseInt(value.slice(index, index + 2), 16);
+  return `rgba(${channel(0)}, ${channel(2)}, ${channel(4)}, ${opacity})`;
+}
+
+export function initial(name: string): string {
+  return (name.trim()[0] ?? '?').toUpperCase();
 }

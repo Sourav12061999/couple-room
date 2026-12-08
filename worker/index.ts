@@ -1,9 +1,11 @@
-import { accountRoute, getPair, getSession, type AccountEnv } from './accounts';
-import { catalog, subscriptions, testItem } from './catalog';
+import { accountRoute, getRoomAccess, getSession, type AccountEnv } from './accounts';
 import { serveTestMedia } from './media';
+import { enabledProviders, testMediaEnabled } from './providers';
+import { sampleMediaPath, samplePage } from './sample';
+import { titlesRoute, type TitlesEnv } from './titles';
 export { WatchRoom } from './room';
 
-interface Env extends AccountEnv {
+interface Env extends AccountEnv, TitlesEnv {
   ROOMS: DurableObjectNamespace;
   ASSETS?: Fetcher;
   TEST_MEDIA_ENABLED?: string;
@@ -39,28 +41,33 @@ export default {
     if (url.pathname === '/health' && request.method === 'GET') return json({ ok: true });
     const room = (id: string) => env.ROOMS.get(env.ROOMS.idFromName(id));
     try {
-      if (url.pathname === testItem.mediaPath && (request.method === 'GET' || request.method === 'HEAD')) {
-        if (env.ASSETS && catalog(env).some((item) => item.id === testItem.id)) {
-          return await serveTestMedia(request, env.ASSETS);
-        }
+      if (url.pathname === sampleMediaPath && (request.method === 'GET' || request.method === 'HEAD')) {
+        if (env.ASSETS && testMediaEnabled(env)) return await serveTestMedia(request, env.ASSETS);
         return json({ error: 'This route does not exist.' }, 404);
+      }
+      if (url.pathname.startsWith('/sample/')) {
+        const sample = testMediaEnabled(env) ? samplePage(request) : null;
+        return sample ?? json({ error: 'This route does not exist.' }, 404);
       }
       const accountResponse = await accountRoute(request, env, async (id, revoke) => {
         const result = await room(id).fetch('https://room.internal/revoke', { method: 'POST', body: JSON.stringify(revoke) });
         if (!result.ok) throw new Error('Room revocation failed');
       });
       if (accountResponse) return accountResponse;
+      const isTitles = (url.pathname === '/v1/titles' || url.pathname.startsWith('/v1/titles/')) && request.method === 'GET';
       const isCatalog = url.pathname === '/v1/catalog' && request.method === 'GET';
       const isRoom = url.pathname === '/v1/room' && request.method === 'GET';
       const isRelay = url.pathname === '/v1/room/relay' && request.method === 'POST';
-      if (!isCatalog && !isRoom && !isRelay) return json({ error: 'This route does not exist.' }, 404);
+      if (!isCatalog && !isTitles && !isRoom && !isRelay) return json({ error: 'This route does not exist.' }, 404);
       const session = await getSession(request, env);
       if (!session) return json({ error: 'Sign in to continue.' }, 401);
-      if (isCatalog) return json({ items: catalog(env), providers: subscriptions });
-      const pair = await getPair(env, session.id, session.sessionId);
-      if (!pair) return json({ error: 'Add your partner before joining a room.' }, 403);
-      const target = room(pair.id);
+      if (isTitles) return await titlesRoute(request, env);
+      if (isCatalog) return json({ providers: enabledProviders(env).map(({ id, name }) => ({ id, name })) });
+      const access = await getRoomAccess(env, session.id, session.sessionId);
+      if (!access) return json({ error: 'Sign in to continue.' }, 401);
+      const target = room(access.id);
       if (isRelay) {
+        if (access.solo) return json({ error: 'Invite your partner to talk and share your screen.' }, 403);
         const granted = await target.fetch('https://room.internal/relay', {
           method: 'POST', body: JSON.stringify({ userId: session.id, sessionId: session.sessionId }),
         });
@@ -73,10 +80,11 @@ export default {
       const identifier = /^[a-zA-Z0-9-]{8,80}$/;
       if (!identifier.test(device) || !identifier.test(instance)) return json({ error: 'Device and app instance IDs are required.' }, 400);
       const headers = new Headers({
-        Upgrade: 'websocket', 'x-room-pair': pair.id, 'x-room-user': session.id,
+        Upgrade: 'websocket', 'x-room-pair': access.id, 'x-room-user': session.id,
         'x-room-session': session.sessionId, 'x-room-expiry': String(session.expiresAt),
         'x-room-device': device, 'x-room-instance': instance, 'x-room-takeover': url.searchParams.get('takeover') === '1' ? '1' : '0',
-        'x-room-members': JSON.stringify(pair.members),
+        'x-room-members': JSON.stringify(access.members), 'x-room-origin': url.origin,
+        'x-room-protocol': url.searchParams.get('v') ?? '',
       });
       return await target.fetch('https://room.internal/connect', { headers });
     } catch (error) {

@@ -47,7 +47,7 @@ Couple Room ships as direct downloads for Mac and Android, and nobody has to buy
 
 **Shared logic.** `mobile/src/core/` holds platform-free TypeScript: protocol types, room clock, API client, playback controller, room session, and account store. These ports mirror `RoomProtocol.swift`, `RoomClock.swift`, `WatchAPI.swift`, `RoomPlayback.swift`, `RoomModel.swift`, and `AccountModel.swift` with the same constants. Native code reaches the core through small interfaces, so Jest can test it and a Node test can run it against the real Worker.
 
-**Native libraries.** `react-native-webrtc` 155 provides peer connections, the microphone, and `getDisplayMedia`. Its media projection foreground service is enabled. `react-native-video` 6 provides the local player. `react-native-keychain` stores the session token and device ID in the Android Keystore. `@react-native-community/slider` provides the seek bar.
+**Native libraries.** `react-native-webrtc` 155 provides peer connections, the microphone, and `getDisplayMedia`. Its media projection foreground service is enabled. A small native web view of our own (`CoupleWebView`, Kotlin with `androidx.webkit`) is the local player: it opens each service's website and runs the shared player bridge in every frame. It replaced `react-native-video` on 2026-12-07; see [Watch together on real services](2026-12-07-watch-together-design.md). `react-native-keychain` stores the session token and device ID in the Android Keystore. `@react-native-community/slider` provides the seek bar.
 
 **Android screen sharing.** The browsing partner taps **Share screen**. Android shows its system consent dialog, and the library starts a foreground service with a notification. The share stops when the person stops it, chooses a video, leaves the room, or moves the app to the background. Backgrounding closes the room connection, as it does on Mac.
 
@@ -57,4 +57,4 @@ Couple Room ships as direct downloads for Mac and Android, and nobody has to buy
 
 ## Left to the builder
 
-The component layout inside each screen, as long as it follows the existing theme. This includes the ink, slate, cream, lavender, lilac, and amber colors, Bricolage Grotesque for titles, Atkinson Hyperlegible Next for text, and readable state labels. Also left to the builder: the error wording for Android-only failures, and how the Android room arranges chat on a narrow phone.
+The component layout inside each screen, as long as it follows the existing theme. This includes the private-screening colors (night, velvet, curtain, plush, moonlight, mauve, blush, marquee and ember), Cormorant Garamond SemiBold Italic for titles, Jost for text, and readable state labels. Also left to the builder: the error wording for Android-only failures, and how the Android room arranges chat on a narrow phone.

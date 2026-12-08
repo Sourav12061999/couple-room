@@ -43,6 +43,7 @@ struct RoomRemoteVideo: NSViewRepresentable {
 
     func makeNSView(context: Context) -> RoomVideoSurface {
         let view = RoomVideoSurface()
+        view.delegate = context.coordinator
         media.attachRemoteVideo(view)
         return view
     }
@@ -80,6 +81,7 @@ struct RoomRemoteVideo: UIViewRepresentable {
     func makeUIView(context: Context) -> RoomVideoSurface {
         let view = RoomVideoSurface()
         view.videoContentMode = .scaleAspectFit
+        view.delegate = context.coordinator
         media.attachRemoteVideo(view)
         return view
     }
@@ -92,9 +94,15 @@ struct RoomRemoteVideo: UIViewRepresentable {
 }
 #endif
 
+/// Ties a remote video view to the room's media, and tells it the shape of
+/// the frames arriving, so the shared screen is shown undistorted.
 @MainActor
-final class RoomVideoSurfaceBinding {
+final class RoomVideoSurfaceBinding: NSObject, LKRTCVideoViewDelegate {
     weak var media: RoomMedia?
 
     init(media: RoomMedia) { self.media = media }
+
+    nonisolated func videoView(_ videoView: any LKRTCVideoRenderer, didChangeVideoSize size: CGSize) {
+        Task { @MainActor [weak self] in self?.media?.remoteVideoChanged(size: size) }
+    }
 }

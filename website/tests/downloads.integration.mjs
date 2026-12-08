@@ -49,7 +49,7 @@ test('Cloudflare serves the Astro page with Mac and Android downloads', async ()
     const page = await runtime.fetch(origin);
     assert.equal(page.status, 200);
     const html = await page.text();
-    assert.match(html, /Movie night,/);
+    assert.match(html, /Save me a seat\./);
     assert.match(html, /href="\/downloads\/mac"/);
     assert.match(html, /Download for Mac/);
     assert.match(html, /Open Anyway/);
@@ -59,6 +59,11 @@ test('Cloudflare serves the Astro page with Mac and Android downloads', async ()
     assert.match(html, /Download for Android/);
     assert.match(html, /Android 7 or later/);
     assert.doesNotMatch(html, /iPad|TestFlight/i);
+    for (const service of ['Netflix', 'YouTube', 'Crunchyroll', 'Prime Video']) assert.match(html, new RegExp(service));
+    assert.match(html, /presses play to choose/);
+    assert.match(html, /each on your own account/);
+    assert.match(html, /Netflix plays on Mac for now/);
+    assert.doesNotMatch(html, /Disney|Hotstar/i);
     const href = html.match(/href="(\/[^"\s]+\.css)"/)?.[1];
     assert.ok(href);
     const css = await runtime.fetch(`${origin}${href}`);

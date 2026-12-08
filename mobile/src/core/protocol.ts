@@ -17,30 +17,32 @@ export interface Account {
   invitations: Invitation[];
 }
 
-export interface CatalogItem {
-  id: string;
-  provider: string;
-  title: string;
-  durationMs: number;
-  mediaPath: string;
-}
+// A title on a streaming service. Its length is 0 until a player reports it.
+export interface WatchItem { id: string; provider: string; title: string; url: string; durationMs: number }
 
-export interface SubscriptionProvider { id: string; name: string; status: string }
-export interface Catalog { items: CatalogItem[]; providers: SubscriptionProvider[] }
+// The services the server offers. The sample appears only where it hosts it.
+export interface Catalog { providers: { id: string; name: string }[] }
+
+export type Platform = 'mac' | 'android' | 'ios';
+export interface DeviceInfo { platform: Platform; providers: string[] }
 
 export interface ShareState {
   id: number;
   status: 'off' | 'starting' | 'live' | 'stopping';
   acknowledged: string[];
+  // The chooser's screen is hidden while they sign in.
+  hidden: boolean;
 }
 
 export type PlayerFailure = 'region' | 'subscription' | 'edition' | 'unavailable' | 'playback';
+// Why a player waits: an ad (buffering) or a signed-out account (blocked).
+export type PlayerReason = PlayerFailure | 'ad' | 'signin';
 export type PlayerReport = 'ready' | 'buffering' | 'blocked' | 'ended';
 
 export interface PlayerState {
   online: boolean;
   status: 'idle' | 'loading' | PlayerReport;
-  reason?: PlayerFailure;
+  reason?: PlayerReason;
 }
 
 export interface Timeline {
@@ -58,12 +60,18 @@ export interface RoomSnapshot {
   mediaGeneration: number;
   members: RoomUser[];
   leaderId: string;
-  phase: 'browsing' | 'closingShare' | 'playback';
+  // The lobby is where an activity is picked; watching moves through
+  // browsing, closingShare and playback.
+  phase: 'lobby' | 'browsing' | 'closingShare' | 'playback';
+  provider: string | null;
   share: ShareState;
-  item: CatalogItem | null;
+  item: WatchItem | null;
   timeline: Timeline;
   players: Record<string, PlayerState>;
   messages: ChatMessage[];
+  // Members a held film waits for (someone who dropped out mid-film).
+  awaiting?: string[];
+  devices: Record<string, DeviceInfo>;
 }
 
 export interface MediaSignal {
@@ -83,18 +91,30 @@ export type RoomEvent =
   | { type: 'error'; error: string };
 
 export type RoomCommand =
+  | { type: 'hello'; platform: Platform; providers: string[] }
+  | { type: 'open'; revision: number; activity: 'watch'; provider: string }
   | { type: 'pass' | 'return' | 'shareStart' | 'play' | 'pause'; revision: number }
-  | { type: 'select'; revision: number; itemId: string }
+  | { type: 'select'; revision: number; url: string; title: string; positionMs: number }
+  | { type: 'choose'; provider: string; url: string; title: string; positionMs: number }
   | { type: 'seek'; revision: number; positionMs: number }
   | { type: 'shareLive' | 'shareStop' | 'shareStopped'; shareId: number }
-  | { type: 'player'; generation: number; status: PlayerReport; positionMs: number; reason?: PlayerFailure }
+  | { type: 'shareHidden'; shareId: number; hidden: boolean }
+  | { type: 'player'; generation: number; status: PlayerReport; positionMs: number; durationMs?: number; reason?: PlayerReason }
   | { type: 'chat'; text: string }
   | { type: 'ping'; at: number }
   | { type: 'signal'; signal: MediaSignal; mediaGeneration: number };
 
+// A friendly name from an email address: "alex.smith+films@x" is "Alex Smith",
+// "sourav1999@x" is "Sourav". Mirrors RoomUser.name in RoomProtocol.swift.
 export function displayName(user: RoomUser): string {
-  const local = user.email.split('@')[0];
-  return local ? local : 'Partner';
+  const local = (user.email.split('@')[0] ?? '').split('+')[0] ?? '';
+  const words = local.split(/[._-]+/).map((word) => word.replace(/[0-9]+/g, '')).filter(Boolean);
+  if (words.length === 0) return local || 'Partner';
+  return words.slice(0, 2).map((word) => word[0].toUpperCase() + word.slice(1)).join(' ');
+}
+
+export function firstName(user: RoomUser): string {
+  return displayName(user).split(' ')[0];
 }
 
 export function playerDescription(state?: PlayerState): string {
@@ -103,9 +123,10 @@ export function playerDescription(state?: PlayerState): string {
   switch (state.status) {
     case 'ready': return 'Ready';
     case 'loading': return 'Loading video';
-    case 'buffering': return 'Buffering';
+    case 'buffering': return state.reason === 'ad' ? 'Watching an ad' : 'Buffering';
     case 'blocked':
       switch (state.reason) {
+        case 'signin': return 'Needs to sign in';
         case 'region': return 'Unavailable in this region';
         case 'subscription': return 'Subscription required';
         case 'edition': return 'Different version';

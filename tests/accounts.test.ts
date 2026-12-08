@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { Database, type SQLQueryBindings } from "bun:sqlite";
-import { accountRoute, getPair, getSession, type AccountEnv } from "../worker/accounts";
+import { accountRoute, getPair, getRoomAccess, getSession, soloRoomId, type AccountEnv } from "../worker/accounts";
 
 const schema = await Bun.file(new URL("../migrations/0001_accounts.sql", import.meta.url)).text();
 const minute = 60_000;
@@ -169,8 +169,40 @@ test("expired codes cannot create a session and expired sessions fail authorizat
   now += 11 * minute;
   expect((await call("POST", "/v1/auth/verify", { email, code })).status).toBe(401);
   const { token } = await signIn(email);
-  now += 31 * day;
+  now += 91 * day;
   expect((await call("GET", "/v1/account", undefined, token)).status).toBe(401);
+});
+
+test("a session stays signed in while it is used, and ends after months of not being used", async () => {
+  const { token } = await signIn("alice@example.com");
+  const stored = () => db.query<{ expires_at: number }, []>("SELECT expires_at FROM sessions").get()!.expires_at;
+  const first = stored();
+
+  // Used within the day: nothing is written.
+  now += 6 * 60 * minute;
+  expect((await call("GET", "/v1/account", undefined, token)).status).toBe(200);
+  expect(stored()).toBe(first);
+
+  // Used every few weeks, it never runs out, well past the first 90 days.
+  for (let visit = 0; visit < 6; visit += 1) {
+    now += 40 * day;
+    expect((await call("GET", "/v1/account", undefined, token)).status).toBe(200);
+    expect(stored()).toBe(now + 90 * day);
+  }
+
+  // Left alone for longer than a session lasts, it ends.
+  now += 91 * day;
+  expect((await call("GET", "/v1/account", undefined, token)).status).toBe(401);
+});
+
+test("the room accepts a session that has been renewed past its first expiry", async () => {
+  const { token, user } = await signIn("alice@example.com");
+  const session = await getSession(request("GET", "/v1/account", undefined, token), env);
+  now += 60 * day;
+  await getSession(request("GET", "/v1/account", undefined, token), env);
+  now += 60 * day;
+  // 120 days after sign-in: past the first 90, but renewed at day 60.
+  expect(await getRoomAccess(env, user.id, session!.sessionId)).not.toBeNull();
 });
 
 test("a production code is delivered through the Email Sending binding", async () => {
@@ -380,4 +412,40 @@ test("deleting an unpaired account removes incoming and outgoing invitations", a
     const response = await call("GET", "/v1/account", undefined, token);
     expect(await response.json()).toMatchObject({ invitations: [] });
   }
+});
+
+test("an unpaired session gets a room of its own, and pairing moves both partners into the shared room", async () => {
+  const alice = await signIn("alice@example.com");
+  const bob = await signIn("bob@example.com");
+  const session = await getSession(request("GET", "/v1/account", undefined, alice.token), env);
+  expect(await getRoomAccess(env, alice.user.id, session!.sessionId)).toEqual({
+    id: soloRoomId(alice.user.id), members: [alice.user], solo: true,
+  });
+
+  const id = await invite(alice.token, bob.user.email);
+  const revocations: unknown[] = [];
+  const accepted = await call("POST", "/v1/pair/accept", { id }, bob.token, async (room, options) => {
+    revocations.push({ room, ...options });
+  });
+  expect(accepted.status).toBe(200);
+  expect(revocations).toHaveLength(2);
+  expect(revocations).toContainEqual({ room: soloRoomId(alice.user.id), reason: "paired" });
+  expect(revocations).toContainEqual({ room: soloRoomId(bob.user.id), reason: "paired" });
+
+  const shared = await getRoomAccess(env, alice.user.id, session!.sessionId);
+  expect(shared).toMatchObject({ id: (await getPair(env, alice.user.id))!.id, solo: false });
+  expect(shared!.members).toHaveLength(2);
+});
+
+test("signing out while unpaired closes that session in your own room without blocking on it", async () => {
+  const alice = await signIn("alice@example.com");
+  const session = await getSession(request("GET", "/v1/account", undefined, alice.token), env);
+  const revocations: unknown[] = [];
+  const result = await call("POST", "/v1/auth/sign-out", undefined, alice.token, async (room, options) => {
+    revocations.push({ room, ...options });
+    throw new Error("room unavailable");
+  });
+  expect(result.status).toBe(200);
+  expect(revocations).toEqual([{ room: soloRoomId(alice.user.id), userId: alice.user.id, sessionId: session!.sessionId }]);
+  expect(await getRoomAccess(env, alice.user.id, session!.sessionId)).toBeNull();
 });

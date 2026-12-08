@@ -15,7 +15,6 @@
     "react-native": "0.88.1",
     "react-native-keychain": "11.0.0",
     "react-native-safe-area-context": "^5.5.2",
-    "react-native-video": "6.20.0",
     "react-native-webrtc": "155.0.2"
   },
   "devDependencies": {
@@ -38,6 +37,14 @@
     "prettier": "2.8.8",
     "react-test-renderer": "19.3.0",
     "typescript": "^6.0.3"
+  },
+  "codegenConfig": {
+    "name": "CoupleRoomSpec",
+    "type": "components",
+    "jsSrcsDir": "src/native/specs",
+    "android": {
+      "javaPackageName": "dev.coupleroom.app.webview"
+    }
   },
   "engines": {
     "node": ">= 22.11.0"

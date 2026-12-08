@@ -33,6 +33,8 @@ interface ShareSession {
   stream: MediaStream | null;
   track: MediaStreamTrack | null;
   stopRequested: boolean;
+  // Whether the partner is being sent nothing (the chooser is signing in).
+  hidden: boolean;
 }
 
 // Whole-screen consent only. Android 14+ otherwise offers "A single app",
@@ -77,6 +79,8 @@ export class WebRtcMedia extends Observable implements MediaPort {
   private microphoneRequest = 0;
   private remoteAttached = false;
   private remoteStream: MediaStream | null = null;
+  // Kept across shares: one started while hidden starts hidden.
+  private shareHidden = false;
 
   constructor(createPeer: CreatePeer = (servers, initiator) => new RoomPeer(servers, initiator)) {
     super();
@@ -111,7 +115,7 @@ export class WebRtcMedia extends Observable implements MediaPort {
     const sender = this.peer?.videoSender;
     if (!this.connected || !sender) throw new Error(mediaErrors.notConnected);
     if (this.share) throw new Error('Stop the current screen share before starting another.');
-    const session: ShareSession = { startup: Promise.resolve(), stream: null, track: null, stopRequested: false };
+    const session: ShareSession = { startup: Promise.resolve(), stream: null, track: null, stopRequested: false, hidden: false };
     session.startup = (async () => {
       session.stream = await systemPrompts.around(() => mediaDevices.getDisplayMedia(displayCapture));
       session.track = session.stream.getVideoTracks()[0] ?? null;
@@ -123,14 +127,24 @@ export class WebRtcMedia extends Observable implements MediaPort {
       if (session.stopRequested) throw new Error(mediaErrors.captureUnavailable);
       if (!this.connected || this.peer?.videoSender !== sender) throw new Error(mediaErrors.notConnected);
       const track = session.track!;
-      await sender.replaceTrack(track);
+      session.hidden = this.shareHidden;
+      await sender.replaceTrack(session.hidden ? null : track);
       track.addEventListener('ended', () => this.captureInterrupted(session));
       this.screenShareActive = true;
+      // Hidden or shown again while the track was being attached.
+      this.applyHidden(session);
       this.changed();
     } catch (error) {
       if (!session.stopRequested) await this.stopScreenShare();
       throw new Error(errorText(error, mediaErrors.captureUnavailable));
     }
+  }
+
+  // While hidden the share keeps running, but the partner is sent no video.
+  setScreenShareHidden(hidden: boolean): void {
+    this.shareHidden = hidden;
+    const session = this.share;
+    if (session && this.screenShareActive) this.applyHidden(session);
   }
 
   unpublishScreenShare(): void {
@@ -230,6 +244,13 @@ export class WebRtcMedia extends Observable implements MediaPort {
     this.remoteStream = new MediaStream([track]);
     this.remoteStreamUrl = this.remoteStream.toURL();
     this.changed();
+  }
+
+  private applyHidden(session: ShareSession): void {
+    const sender = this.peer?.videoSender;
+    if (!sender || !session.track || session.stopRequested || session.hidden === this.shareHidden) return;
+    session.hidden = this.shareHidden;
+    sender.replaceTrack(session.hidden ? null : session.track).catch(() => undefined);
   }
 
   private releaseMicrophone(): void {

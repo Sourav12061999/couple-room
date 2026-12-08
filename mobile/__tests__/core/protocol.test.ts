@@ -11,13 +11,17 @@ test('playerDescription matches Mac copy', () => {
   expect(online('blocked', 'subscription')).toBe('Subscription required');
   expect(online('blocked', 'edition')).toBe('Different version');
   expect(online('blocked', 'playback')).toBe('Unable to play');
+  expect(online('blocked', 'signin')).toBe('Needs to sign in');
+  expect(online('buffering', 'ad')).toBe('Watching an ad');
   expect(online('ended')).toBe('Finished');
   expect(online('idle')).toBe('Here');
   expect(playerDescription(undefined)).toBe('Connecting');
 });
 
-test('displayName uses the email local part', () => {
-  expect(displayName({ id: 'a', email: 'sam.lee@example.com' })).toBe('sam.lee');
+test('displayName turns the email local part into a name', () => {
+  expect(displayName({ id: 'a', email: 'sam.lee@example.com' })).toBe('Sam Lee');
+  expect(displayName({ id: 'a', email: 'sourav12061999+films@example.com' })).toBe('Sourav');
+  expect(displayName({ id: 'a', email: '1999@example.com' })).toBe('1999');
   expect(displayName({ id: 'a', email: '@example.com' })).toBe('Partner');
 });
 

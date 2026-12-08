@@ -9,8 +9,12 @@ set -euo pipefail
 : "${OTP_SECRET:?Set the sign-in secret}"
 : "${TURN_KEY_ID:?Set the Cloudflare TURN key ID}"
 : "${TURN_API_TOKEN:?Set the Cloudflare TURN key secret}"
+# Optional: the key for the title cards. Without it the room works and the
+# cards say titles are unavailable.
+STREAMING_API_KEY="${STREAMING_API_KEY:-}"
+[[ -n $STREAMING_API_KEY ]] || echo "No STREAMING_API_KEY: deploying without title cards." >&2
 export COUPLE_D1_DATABASE_ID COUPLE_API_URL
-export EMAIL_FROM OTP_SECRET TURN_KEY_ID TURN_API_TOKEN
+export EMAIL_FROM OTP_SECRET TURN_KEY_ID TURN_API_TOKEN STREAMING_API_KEY
 
 umask 077
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/coupleroom-deploy.XXXXXX")
@@ -26,11 +30,11 @@ if (url.protocol !== 'https:' || url.pathname !== '/' || url.username || url.pas
 if (!/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(process.env.COUPLE_D1_DATABASE_ID)) {
   throw new Error('COUPLE_D1_DATABASE_ID must be a database UUID.');
 }
-const { EMAIL_FROM, OTP_SECRET, TURN_KEY_ID, TURN_API_TOKEN } = process.env;
+const { EMAIL_FROM, OTP_SECRET, TURN_KEY_ID, TURN_API_TOKEN, STREAMING_API_KEY } = process.env;
 if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(EMAIL_FROM) || OTP_SECRET.trim().length < 32) {
   throw new Error('Supply a verified sender address and a sign-in secret of at least 32 characters.');
 }
-writeFileSync(process.argv[2], JSON.stringify({ EMAIL_FROM, OTP_SECRET, TURN_KEY_ID, TURN_API_TOKEN }), { mode: 0o600 });
+writeFileSync(process.argv[2], JSON.stringify({ EMAIL_FROM, OTP_SECRET, TURN_KEY_ID, TURN_API_TOKEN, ...(STREAMING_API_KEY && { STREAMING_API_KEY }) }), { mode: 0o600 });
 JS
 
 ./node_modules/.bin/cf d1 migrations apply "$COUPLE_D1_DATABASE_ID" --dir migrations

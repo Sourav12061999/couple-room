@@ -1,6 +1,22 @@
+import { readFileSync } from "node:fs";
 import { bindings, defineConfig, exports } from "cf/config";
 
 const workerName = process.env.COUPLE_WORKER_NAME ?? "couple-watch-room";
+
+// The title cards' catalog key is optional: without it the room works and the
+// cards say titles are unavailable. So a deploy never waits on it, the secret
+// is declared only when this build has a key, in the environment or, for local
+// development, in .dev.vars.
+function hasStreamingKey(): boolean {
+  // An explicit value, even an empty one, decides: tests and CI set it.
+  const fromEnvironment = process.env.STREAMING_API_KEY;
+  if (fromEnvironment !== undefined) return fromEnvironment !== "";
+  try {
+    return /^\s*STREAMING_API_KEY\s*=\s*\S/m.test(readFileSync(".dev.vars", "utf8"));
+  } catch {
+    return false;
+  }
+}
 
 export default defineConfig({
   worker: {
@@ -21,6 +37,7 @@ export default defineConfig({
       OTP_SECRET: bindings.secret(),
       TURN_KEY_ID: bindings.secret(),
       TURN_API_TOKEN: bindings.secret(),
+      ...(hasStreamingKey() && { STREAMING_API_KEY: bindings.secret() }),
     },
     exports: {
       WatchRoom: exports.durableObject({ storage: "sqlite" }),

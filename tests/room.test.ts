@@ -1,26 +1,41 @@
 import { describe, expect, test } from 'bun:test';
+import { enabledProviders } from '../worker/providers';
 import { applyCommand, createRoom, presence, positionAt, reconcilePresence, type RoomCommand, type RoomState } from '../worker/room-state';
-import { testItem } from '../worker/catalog';
 
 const members: [{ id: string; email: string }, { id: string; email: string }] = [
   { id: 'one', email: 'one@example.com' },
   { id: 'two', email: 'two@example.com' },
 ];
 const now = 10_000;
+const api = 'https://api.example.com';
+const providers = enabledProviders({ TEST_MEDIA_ENABLED: 'true' });
+const sampleUrl = `${api}/sample/watch/sync-test`;
+const sampleId = 'sample:sync-test';
 
 function onlineRoom() {
   return presence(presence(createRoom(members, now), 'one', true, now), 'two', true, now);
 }
 
+function attempt(room: RoomState, who: string, command: RoomCommand, at = now, instance = who) {
+  return applyCommand(room, who, command, at, providers, api, instance);
+}
+
 function act(room: RoomState, who: string, command: RoomCommand, at = now, instance = who) {
-  const result = applyCommand(room, who, command, at, [testItem], instance);
+  const result = attempt(room, who, command, at, instance);
   expect(result.error).toBeUndefined();
   return result.state;
 }
 
+function opened(room: RoomState, who = 'one', provider = 'sample', instance = who) {
+  return act(room, who, { type: 'open', revision: room.revision, activity: 'watch', provider }, now, instance);
+}
+
+function choose(room: RoomState, who = 'one', url = sampleUrl, positionMs = 0, instance = who) {
+  return act(room, who, { type: 'select', revision: room.revision, url, title: 'Sync test', positionMs }, now, instance);
+}
+
 function selected() {
-  const room = onlineRoom();
-  return act(room, 'one', { type: 'select', revision: room.revision, itemId: testItem.id });
+  return choose(opened(onlineRoom()));
 }
 
 function ready(room: RoomState, who: string, at = now, positionMs = 0) {
@@ -29,40 +44,40 @@ function ready(room: RoomState, who: string, at = now, positionMs = 0) {
 
 describe('private watch room', () => {
   test('only the browsing lead can select or begin sharing, and control can be passed', () => {
-    const room = onlineRoom();
-    expect(applyCommand(room, 'two', { type: 'shareStart', revision: room.revision }, now, [testItem]).error).toBeDefined();
-    expect(applyCommand(room, 'two', { type: 'select', revision: room.revision, itemId: testItem.id }, now, [testItem]).error).toBeDefined();
+    const room = opened(onlineRoom());
+    expect(attempt(room, 'two', { type: 'shareStart', revision: room.revision }).error).toBeDefined();
+    expect(attempt(room, 'two', { type: 'select', revision: room.revision, url: sampleUrl, title: 'Sync test', positionMs: 0 }).error).toBeDefined();
     const changed = act(room, 'one', { type: 'pass', revision: room.revision });
     expect(changed.leaderId).toBe('two');
     expect(act(changed, 'two', { type: 'shareStart', revision: changed.revision }).share.status).toBe('starting');
   });
 
   test('a selected video stays unavailable until the matching share stops on both devices', () => {
-    let room = onlineRoom();
+    let room = opened(onlineRoom());
     room = act(room, 'one', { type: 'shareStart', revision: room.revision });
     const shareId = room.share.id;
-    room = act(room, 'one', { type: 'select', revision: room.revision, itemId: testItem.id });
+    room = choose(room);
     expect(room.phase).toBe('closingShare');
     expect(room.item).toBeNull();
     room = act(room, 'two', { type: 'shareStopped', shareId });
     room = act(room, 'one', { type: 'shareStopped', shareId: shareId - 1 });
     expect(room.item).toBeNull();
     room = act(room, 'one', { type: 'shareStopped', shareId });
-    expect(room.item?.id).toBe(testItem.id);
+    expect(room.item?.id).toBe(sampleId);
     expect(room.share.status).toBe('off');
     expect(room.timeline.playing).toBe(false);
   });
 
   test('a replacement device cannot confirm that the capture owner stopped sharing', () => {
-    let room = onlineRoom();
+    let room = opened(onlineRoom(), 'one', 'sample', 'original-app');
     room = act(room, 'one', { type: 'shareStart', revision: room.revision }, now, 'original-app');
     const shareId = room.share.id;
-    room = act(room, 'one', { type: 'select', revision: room.revision, itemId: testItem.id }, now, 'original-app');
+    room = choose(room, 'one', sampleUrl, 0, 'original-app');
     room = act(room, 'two', { type: 'shareStopped', shareId });
-    const replacement = applyCommand(room, 'one', { type: 'shareStopped', shareId }, now, [testItem], 'another-app');
+    const replacement = attempt(room, 'one', { type: 'shareStopped', shareId }, now, 'another-app');
     expect(replacement.state.item).toBeNull();
     expect(replacement.state.share.acknowledged).toEqual(['two']);
-    expect(act(room, 'one', { type: 'shareStopped', shareId }, now, 'original-app').item?.id).toBe(testItem.id);
+    expect(act(room, 'one', { type: 'shareStopped', shareId }, now, 'original-app').item?.id).toBe(sampleId);
   });
 
   test('two ready players start on a future clock and buffering holds at a common point', () => {
@@ -115,23 +130,110 @@ describe('private watch room', () => {
     expect(room.players.two).toMatchObject({ status: 'blocked', reason: 'region' });
     expect(room.timeline.playing).toBe(false);
     room = act(room, 'one', { type: 'return', revision: room.revision });
-    expect(room).toMatchObject({ phase: 'browsing', item: null });
+    expect(room).toMatchObject({ phase: 'lobby', provider: null, item: null });
     expect(room.players.two.status).toBe('idle');
   });
 
-  test('disconnect ends active browsing capture and holds a choice until both confirm', () => {
-    let room = onlineRoom();
+  test('a chooser who drops while their share stops has stopped it, so their partner finishes the choice', () => {
+    let room = opened(onlineRoom());
     room = act(room, 'one', { type: 'shareStart', revision: room.revision });
     const shareId = room.share.id;
     room = act(room, 'one', { type: 'shareLive', shareId });
-    room = act(room, 'one', { type: 'select', revision: room.revision, itemId: testItem.id });
+    room = choose(room);
     room = presence(room, 'one', false, now + 1_000);
     expect(room.item).toBeNull();
-    expect(room.share.status).toBe('stopping');
+    expect(room.share).toMatchObject({ status: 'stopping', acknowledged: ['one'] });
     room = presence(room, 'one', true, now + 2_000);
     room = act(room, 'two', { type: 'shareStopped', shareId });
-    expect(room.item).toBeNull();
-    expect(act(room, 'one', { type: 'shareStopped', shareId }).item?.id).toBe(testItem.id);
+    expect(room).toMatchObject({ phase: 'playback', share: { status: 'off' } });
+    expect(room.item?.id).toBe(sampleId);
+  });
+
+  test('a partner who drops mid-share leaves the chooser free to carry on', () => {
+    let room = opened(onlineRoom());
+    room = act(room, 'one', { type: 'shareStart', revision: room.revision });
+    const shareId = room.share.id;
+    room = act(room, 'one', { type: 'shareLive', shareId });
+    room = presence(room, 'two', false, now + 1_000);
+    expect(room.phase).toBe('closingShare');
+    room = act(room, 'one', { type: 'shareStopped', shareId });
+    expect(room).toMatchObject({ phase: 'browsing', leaderId: 'one', provider: 'sample', share: { status: 'off' } });
+    expect(choose(room).phase).toBe('playback');
+    expect(act(room, 'one', { type: 'return', revision: room.revision }).phase).toBe('lobby');
+  });
+
+  test('a chooser whose app restarts mid-share gets the room back on the new app', () => {
+    let room = opened(onlineRoom(), 'one', 'sample', 'app-1');
+    room = act(room, 'one', { type: 'shareStart', revision: room.revision }, now, 'app-1');
+    const shareId = room.share.id;
+    room = act(room, 'one', { type: 'shareLive', shareId }, now, 'app-1');
+    room = presence(presence(room, 'one', false, now + 1_000), 'one', true, now + 1_500);
+    room = act(room, 'two', { type: 'shareStopped', shareId });
+    expect(room).toMatchObject({ phase: 'browsing', leaderId: 'one', share: { status: 'off' } });
+    expect(choose(room, 'one', sampleUrl, 0, 'app-2').item?.id).toBe(sampleId);
+  });
+
+  test('both dropping mid-share ends it', () => {
+    let room = opened(onlineRoom());
+    room = act(room, 'one', { type: 'shareStart', revision: room.revision });
+    room = presence(presence(room, 'two', false, now + 1_000), 'one', false, now + 1_000);
+    expect(room).toMatchObject({ phase: 'browsing', share: { status: 'off', acknowledged: [] } });
+  });
+
+  test('a room of your own lets one person choose and watch a film', () => {
+    let room = opened(presence(createRoom([members[0]], now), 'one', true, now));
+    expect(attempt(room, 'one', { type: 'pass', revision: room.revision }).error).toBeDefined();
+    expect(attempt(room, 'one', { type: 'shareStart', revision: room.revision }).error).toBeDefined();
+    room = choose(room);
+    room = ready(room, 'one');
+    expect(room.timeline).toMatchObject({ playing: true, anchorMs: now + 900 });
+    room = act(room, 'one', { type: 'chat', text: 'saving you a seat' });
+    expect(room.messages).toHaveLength(1);
+  });
+
+  test('a partner who has not arrived does not hold up the film', () => {
+    let room = opened(presence(createRoom(members, now), 'one', true, now));
+    room = choose(room);
+    room = ready(room, 'one');
+    expect(room.timeline.playing).toBe(true);
+  });
+
+  test('a partner joining mid-film holds both at the same moment, then starts them together', () => {
+    let room = opened(presence(createRoom(members, now), 'one', true, now));
+    room = choose(room);
+    room = ready(room, 'one');
+    const joined = now + 10_900;
+    room = presence(room, 'two', true, joined);
+    expect(room.timeline).toMatchObject({ playing: false, intent: true, positionMs: 10_000 });
+    expect(room.players.one.status).toBe('loading');
+    room = ready(room, 'one', joined + 500, 10_000);
+    expect(room.timeline.playing).toBe(false);
+    room = ready(room, 'two', joined + 500, 10_000);
+    expect(room.timeline).toMatchObject({ playing: true, positionMs: 10_000, anchorMs: joined + 1_400 });
+  });
+
+  test('a partner who drops out mid-film holds it until they return or someone keeps watching', () => {
+    let room = ready(ready(selected(), 'one'), 'two');
+    const dropped = now + 5_900;
+    room = presence(room, 'two', false, dropped);
+    expect(room.awaiting).toEqual(['two']);
+    room = ready(room, 'one', dropped + 200, 5_000);
+    expect(room.timeline).toMatchObject({ playing: false, intent: true, positionMs: 5_000 });
+
+    const kept = act(room, 'one', { type: 'play', revision: room.revision }, dropped + 300);
+    expect(kept.awaiting).toEqual([]);
+    expect(kept.timeline).toMatchObject({ playing: true, positionMs: 5_000 });
+
+    const back = presence(room, 'two', true, dropped + 2_000);
+    expect(back.awaiting).toEqual([]);
+    const together = ready(ready(back, 'one', dropped + 2_100, 5_000), 'two', dropped + 2_100, 5_000);
+    expect(together.timeline).toMatchObject({ playing: true, positionMs: 5_000 });
+  });
+
+  test('rooms saved before awaiting existed still start', () => {
+    const { awaiting: _awaiting, ...saved } = selected();
+    const room = ready(ready(saved as RoomState, 'one'), 'two');
+    expect(room.timeline.playing).toBe(true);
   });
 
   test('recovering without live sockets drops persisted readiness and holds playback', () => {
@@ -143,3 +245,176 @@ describe('private watch room', () => {
     expect(ready(returning, 'one', now + 4_000, 2_000).timeline.playing).toBe(false);
   });
 });
+
+describe('lobby and services', () => {
+  test('lobby opens a provider for anyone and makes them lead', () => {
+    const room = onlineRoom();
+    expect(room).toMatchObject({ phase: 'lobby', provider: null, item: null });
+    const opened = act(room, 'two', { type: 'open', revision: room.revision, activity: 'watch', provider: 'youtube' });
+    expect(opened).toMatchObject({ phase: 'browsing', provider: 'youtube', leaderId: 'two' });
+    expect(attempt(opened, 'one', { type: 'open', revision: opened.revision, activity: 'watch', provider: 'prime' }).error).toBeDefined();
+    expect(attempt(room, 'one', { type: 'open', revision: room.revision, activity: 'watch', provider: 'hotstar' }).error).toBeDefined();
+  });
+
+  test('a partner can take over choosing when the chooser is away', () => {
+    let room = opened(onlineRoom(), 'one', 'youtube');
+    room = presence(room, 'one', false, now + 1_000);
+    room = act(room, 'two', { type: 'open', revision: room.revision, activity: 'watch', provider: 'crunchyroll' }, now + 1_100);
+    expect(room).toMatchObject({ leaderId: 'two', provider: 'crunchyroll', phase: 'browsing' });
+  });
+
+  test('hello records the device and drops unknown services', () => {
+    let room = onlineRoom();
+    room = act(room, 'two', { type: 'hello', platform: 'android', providers: ['youtube', 'prime', 'hotstar'] });
+    expect(room.devices.two).toEqual({ platform: 'android', providers: ['youtube', 'prime'] });
+  });
+
+  test('open rejects a provider an online partner’s device can’t play', () => {
+    let room = onlineRoom();
+    room = act(room, 'two', { type: 'hello', platform: 'android', providers: ['youtube', 'crunchyroll', 'prime', 'sample'] });
+    const netflix = attempt(room, 'one', { type: 'open', revision: room.revision, activity: 'watch', provider: 'netflix' });
+    expect(netflix.error).toBe('Netflix plays on Mac for now, so Two can’t watch it on their phone.');
+    expect(opened(room, 'one', 'youtube').provider).toBe('youtube');
+    const away = presence(room, 'two', false, now + 1_000);
+    expect(opened(away, 'one', 'netflix').provider).toBe('netflix');
+  });
+
+  test('select validates host and watch pattern', () => {
+    const room = opened(onlineRoom(), 'one', 'youtube');
+    const home = attempt(room, 'one', { type: 'select', revision: room.revision, url: 'https://www.youtube.com/', title: 'Home', positionMs: 0 });
+    expect(home.error).toBe('That page isn’t a title on YouTube.');
+    const forged = attempt(room, 'one', { type: 'select', revision: room.revision, url: 'https://evil.example/watch?v=dQw4w9WgXcQ', title: 'x', positionMs: 0 });
+    expect(forged.error).toBe('That page isn’t a title on YouTube.');
+    const url = 'https://www.youtube.com/watch?v=dQw4w9WgXcQ';
+    const chosen = act(room, 'one', { type: 'select', revision: room.revision, url, title: '  Never gonna  ', positionMs: 42_000 });
+    expect(chosen.item).toEqual({ id: 'youtube:dQw4w9WgXcQ', provider: 'youtube', title: 'Never gonna', url, durationMs: 0 });
+    expect(chosen).toMatchObject({ phase: 'playback', provider: 'youtube' });
+    expect(chosen.timeline).toMatchObject({ positionMs: 42_000, playing: false, intent: true });
+  });
+
+  test('select during a live share stops the share then loads', () => {
+    let room = opened(onlineRoom());
+    room = act(room, 'one', { type: 'shareStart', revision: room.revision });
+    const shareId = room.share.id;
+    room = act(room, 'one', { type: 'shareLive', shareId });
+    room = choose(room, 'one', sampleUrl, 3_000);
+    expect(room).toMatchObject({ phase: 'closingShare', item: null });
+    room = act(act(room, 'two', { type: 'shareStopped', shareId }), 'one', { type: 'shareStopped', shareId });
+    expect(room).toMatchObject({ phase: 'playback', share: { status: 'off' } });
+    expect(room.item?.id).toBe(sampleId);
+    expect(room.timeline.positionMs).toBe(3_000);
+  });
+
+  test('return from browsing with a share goes to lobby after both stop', () => {
+    let room = opened(onlineRoom());
+    room = act(room, 'one', { type: 'shareStart', revision: room.revision });
+    const shareId = room.share.id;
+    room = act(room, 'one', { type: 'return', revision: room.revision });
+    expect(room.phase).toBe('closingShare');
+    room = act(act(room, 'two', { type: 'shareStopped', shareId }), 'one', { type: 'shareStopped', shareId });
+    expect(room).toMatchObject({ phase: 'lobby', provider: null, item: null, share: { status: 'off' } });
+    const quiet = act(opened(onlineRoom()), 'one', { type: 'return', revision: 1 + onlineRoom().revision });
+    expect(quiet).toMatchObject({ phase: 'lobby', provider: null });
+  });
+
+  test('pass during a share hands over after it stops', () => {
+    let room = opened(onlineRoom());
+    room = act(room, 'one', { type: 'shareStart', revision: room.revision });
+    const shareId = room.share.id;
+    room = act(room, 'one', { type: 'pass', revision: room.revision });
+    expect(room).toMatchObject({ phase: 'closingShare', leaderId: 'one' });
+    room = act(act(room, 'two', { type: 'shareStopped', shareId }), 'one', { type: 'shareStopped', shareId });
+    expect(room).toMatchObject({ phase: 'browsing', leaderId: 'two', provider: 'sample' });
+  });
+
+  test('shareHidden only from the owner', () => {
+    let room = opened(onlineRoom(), 'one', 'sample', 'app-1');
+    room = act(room, 'one', { type: 'shareStart', revision: room.revision }, now, 'app-1');
+    const shareId = room.share.id;
+    expect(attempt(room, 'one', { type: 'shareHidden', shareId, hidden: true }, now, 'app-2').state).toBe(room);
+    expect(attempt(room, 'two', { type: 'shareHidden', shareId, hidden: true }).state).toBe(room);
+    room = act(room, 'one', { type: 'shareHidden', shareId, hidden: true }, now, 'app-1');
+    expect(room.share.hidden).toBe(true);
+    room = act(room, 'one', { type: 'shareStop', shareId }, now, 'app-1');
+    room = act(act(room, 'two', { type: 'shareStopped', shareId }), 'one', { type: 'shareStopped', shareId }, now, 'app-1');
+    expect(room.share).toMatchObject({ status: 'off', hidden: false });
+  });
+
+  test('player durationMs fills an unknown duration', () => {
+    let room = selected();
+    expect(room.item?.durationMs).toBe(0);
+    room = act(room, 'one', { type: 'player', generation: room.generation, status: 'ready', positionMs: 0, durationMs: 5_400_000 });
+    expect(room.item?.durationMs).toBe(5_400_000);
+    room = act(room, 'two', { type: 'player', generation: room.generation, status: 'ready', positionMs: 0, durationMs: 5_300_000 });
+    expect(room.item?.durationMs).toBe(5_400_000);
+    expect(room.timeline.playing).toBe(true);
+  });
+
+  test('an ad holds the film and is reported as the reason', () => {
+    let room = ready(ready(selected(), 'one'), 'two');
+    room = act(room, 'two', { type: 'player', generation: room.generation, status: 'buffering', reason: 'ad', positionMs: 1_000 }, now + 1_900);
+    expect(room.timeline).toMatchObject({ playing: false, intent: true, positionMs: 1_000 });
+  });
+
+  test('a signed-out partner is blocked with the signin reason', () => {
+    let room = selected();
+    room = act(room, 'two', { type: 'player', generation: room.generation, status: 'blocked', reason: 'signin', positionMs: 0 });
+    expect(room.players.two).toMatchObject({ status: 'blocked', reason: 'signin' });
+  });
+
+  test('a choice isn’t refused because the room changed a moment before', () => {
+    let room = opened(onlineRoom());
+    room = act(room, 'one', { type: 'shareStart', revision: room.revision });
+    const stale = room.revision;
+    room = act(room, 'one', { type: 'shareLive', shareId: room.share.id });
+    const chosen = act(room, 'one', { type: 'select', revision: stale, url: sampleUrl, title: 'Sync test', positionMs: 0 });
+    expect(chosen.phase).toBe('closingShare');
+  });
+
+  test('a partner who can’t play the service doesn’t hold the film', () => {
+    let room = presence(createRoom(members, now), 'one', true, now);
+    room = opened(room, 'one', 'netflix');
+    room = choose(room, 'one', 'https://www.netflix.com/watch/81234567');
+    room = ready(room, 'one');
+    expect(room.timeline.playing).toBe(true);
+    room = presence(room, 'two', true, now + 5_900);
+    room = act(room, 'two', { type: 'hello', platform: 'android', providers: ['youtube', 'sample'] }, now + 5_900);
+    room = act(room, 'two', { type: 'player', generation: room.generation, status: 'blocked', reason: 'unavailable', positionMs: 0 }, now + 6_000);
+    room = ready(room, 'one', now + 6_000, 5_000);
+    expect(room.timeline).toMatchObject({ playing: true, positionMs: 5_000 });
+  });
+
+  test('choosing and handing over check the partner’s device', () => {
+    let room = opened(presence(createRoom(members, now), 'one', true, now), 'one', 'netflix');
+    room = presence(room, 'two', true, now + 1_000);
+    room = act(room, 'two', { type: 'hello', platform: 'android', providers: ['youtube', 'sample'] });
+    const why = 'Netflix plays on Mac for now, so Two can’t watch it on their phone.';
+    expect(attempt(room, 'one', { type: 'select', revision: room.revision, url: 'https://www.netflix.com/watch/81234567', title: 'x', positionMs: 0 }).error).toBe(why);
+    expect(attempt(room, 'one', { type: 'pass', revision: room.revision }).error).toBe(why);
+  });
+
+  test('while watching, either of you can move you both on to another title on the service', () => {
+    let room = opened(onlineRoom(), 'one', 'youtube');
+    room = act(room, 'one', { type: 'select', revision: room.revision, url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ', title: 'First', positionMs: 0 });
+    room = ready(ready(room, 'one'), 'two');
+    const generation = room.generation;
+    const next = 'https://www.youtube.com/watch?v=9bZkp7q19f0';
+    const moved = act(room, 'two', { type: 'select', revision: room.revision, url: next, title: 'Next', positionMs: 0 }, now + 60_000);
+    expect(moved).toMatchObject({ phase: 'playback', leaderId: 'one', item: { id: 'youtube:9bZkp7q19f0', url: next, title: 'Next' } });
+    expect(moved.timeline).toMatchObject({ positionMs: 0, playing: false, intent: true });
+    expect(moved.generation).toBeGreaterThan(generation);
+    expect(attempt(moved, 'one', { type: 'select', revision: moved.revision, url: next, title: 'Next', positionMs: 0 }).state).toBe(moved);
+    expect(attempt(moved, 'one', { type: 'select', revision: moved.revision, url: sampleUrl, title: 'x', positionMs: 0 }).error).toBe('That page isn’t a title on YouTube.');
+  });
+
+  test('legacy browsing room migrates to lobby', () => {
+    const { provider: _provider, devices: _devices, after: _after, ...rest } = onlineRoom();
+    const legacy = { ...rest, phase: 'browsing', pendingItem: null, share: { id: 0, status: 'off', acknowledged: [], ownerInstance: null } } as unknown as RoomState;
+    const moved = presence(legacy, 'one', false, now + 1_000);
+    expect(moved).toMatchObject({ phase: 'lobby', provider: null, devices: {}, after: null });
+    expect('pendingItem' in moved).toBe(false);
+    const oldFilm = { ...rest, phase: 'playback', item: { id: 'sync-test', provider: 'test', title: 'Sync test', durationMs: 90_000, mediaPath: '/media/sync-test.mp4' } } as unknown as RoomState;
+    expect(presence(oldFilm, 'two', false, now + 1_000)).toMatchObject({ phase: 'lobby', item: null });
+  });
+});
+

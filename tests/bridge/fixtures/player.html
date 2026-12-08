@@ -1,0 +1,36 @@
+<!doctype html>
+<html><head><title>In-page film</title>
+<style>
+  body { margin: 0; background: #222; color: #fff; font: 16px sans-serif; }
+  header { position: fixed; top: 0; left: 0; right: 0; height: 56px; background: #c00; z-index: 50; }
+  .layout { display: flex; gap: 24px; padding: 80px 24px 24px; }
+  .column { width: 640px; transform: translateZ(0); }
+  .wrap { position: relative; padding-top: 56.25%; }
+  .player { position: absolute; inset: 0; background: #000; }
+  .player video { width: 100%; height: 100%; display: block; }
+  .captions { position: absolute; left: 0; right: 0; bottom: 40px; text-align: center; }
+  .controls { position: absolute; left: 0; right: 0; bottom: 0; height: 32px; background: rgba(0, 0, 0, .5); }
+  .sidebar { width: 300px; height: 1200px; background: #333; }
+  .comments { height: 900px; background: #444; }
+  .menu { position: fixed; right: 0; top: 56px; width: 240px; height: 200px; visibility: hidden; }
+  .notice { display: none; position: fixed; left: 40%; top: 40%; width: 300px; height: 120px; background: #fff; color: #000; z-index: 60; }
+</style></head>
+<body>
+<header id="header">Service header</header>
+<div class="layout">
+  <div class="column">
+    <div class="wrap" id="wrap">
+      <div class="player" id="player">
+        <video id="v" src="/clip.webm" muted playsinline preload="auto"></video>
+        <div class="captions" id="captions">A line of subtitles</div>
+        <div class="controls" id="controls"><button id="cc">CC</button></div>
+      </div>
+    </div>
+    <h1 id="title">Episode title</h1>
+    <div class="comments" id="comments">Comments</div>
+  </div>
+  <aside class="sidebar" id="sidebar">Up next</aside>
+</div>
+<div class="menu" id="menu" role="dialog">A closed menu</div>
+<div class="notice" id="notice" role="dialog">Are you still watching?</div>
+</body></html>

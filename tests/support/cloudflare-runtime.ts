@@ -2,6 +2,8 @@ import { createTestServer } from "@cloudflare/test-server";
 import { bindings } from "cf/config";
 
 export async function startCloudflareRuntime({ production = false } = {}) {
+  // Never reach the real title catalog from a test, whatever is in .dev.vars.
+  process.env.STREAMING_API_KEY = "";
   const server = createTestServer({
     workers: [{
       projectDir: new URL("../../", import.meta.url),

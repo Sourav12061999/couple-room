@@ -35,12 +35,15 @@ struct WatchAPI {
         return WatchAPI(base: url.scheme == "https" ? url : safeFallback)
     }
 
-    func url(_ path: String) -> URL {
-        base.appending(path: path.trimmingCharacters(in: CharacterSet(charactersIn: "/")))
+    func url(_ path: String, query: [URLQueryItem] = []) -> URL {
+        let address = base.appending(path: path.trimmingCharacters(in: CharacterSet(charactersIn: "/")))
+        guard !query.isEmpty, var parts = URLComponents(url: address, resolvingAgainstBaseURL: false) else { return address }
+        parts.queryItems = query
+        return parts.url ?? address
     }
 
-    func request<Value: Decodable>(_ path: String, method: String = "GET", token: String? = nil, body: [String: String]? = nil) async throws -> Value {
-        var request = URLRequest(url: url(path), timeoutInterval: 15)
+    func request<Value: Decodable>(_ path: String, query: [URLQueryItem] = [], method: String = "GET", token: String? = nil, body: [String: String]? = nil) async throws -> Value {
+        var request = URLRequest(url: url(path, query: query), timeoutInterval: 15)
         request.httpMethod = method
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         if let token { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
@@ -61,7 +64,9 @@ struct WatchAPI {
     func roomSocket(token: String, device: String, instance: String, takeover: Bool) -> URLSessionWebSocketTask {
         var components = URLComponents(url: url("v1/room"), resolvingAgainstBaseURL: false)!
         components.scheme = base.scheme == "https" ? "wss" : "ws"
-        components.queryItems = [URLQueryItem(name: "deviceId", value: device), URLQueryItem(name: "instanceId", value: instance)]
+        // v names the room protocol; the server tells older apps to update.
+        components.queryItems = [URLQueryItem(name: "v", value: "2"), URLQueryItem(name: "deviceId", value: device),
+                                 URLQueryItem(name: "instanceId", value: instance)]
         if takeover { components.queryItems?.append(URLQueryItem(name: "takeover", value: "1")) }
         var request = URLRequest(url: components.url!, timeoutInterval: 15)
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
@@ -69,7 +74,15 @@ struct WatchAPI {
     }
 }
 
-enum SessionKeychain {
+/// The saved sign-in. On a Mac it lives in the app's own container (see
+/// SessionVault for why the Keychain isn't used there); elsewhere it is in the
+/// Keychain.
+enum SessionStorage {
+    #if os(macOS)
+    static func read(_ server: URL) -> String? { SessionVault.standard().read(server: server) }
+    static func save(_ token: String, server: URL) { SessionVault.standard().save(token, server: server) }
+    static func remove(_ server: URL) { SessionVault.standard().remove(server: server) }
+    #else
     private static func query(_ server: URL) -> [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
          kSecAttrService as String: "dev.coupleroom.session",
@@ -98,4 +111,5 @@ enum SessionKeychain {
     static func remove(_ server: URL) {
         SecItemDelete(query(server) as CFDictionary)
     }
+    #endif
 }

@@ -18,6 +18,9 @@ final class RoomMedia {
     private(set) var connected = false
     private(set) var screenShareActive = false
     private(set) var microphoneEnabled = false
+    /// The shape of your partner's shared screen (their browsing area), once
+    /// its first frame arrives.
+    private(set) var remoteVideoSize: CGSize?
 
     @ObservationIgnored private var peer: RoomPeer?
     @ObservationIgnored private let screenShare = RoomScreenShare()
@@ -26,9 +29,13 @@ final class RoomMedia {
     @ObservationIgnored private var microphoneRequest: UUID?
     @ObservationIgnored private weak var renderer: RoomVideoSurface?
     @ObservationIgnored private var renderedTrack: LKRTCVideoTrack?
+    @ObservationIgnored private var liveFrames: RoomVideoFrames?
+    @ObservationIgnored private var shareHidden = false
+    @ObservationIgnored private var captureRect: CGRect?
 
     #if os(macOS)
     @ObservationIgnored private weak var captureWindowAnchor: NSView?
+    @ObservationIgnored private weak var liveCapture: RoomVisualCapture?
     #endif
 
     private static let initializedSSL = LKRTCInitializeSSL()
@@ -77,18 +84,21 @@ final class RoomMedia {
         let source = factory.videoSource(forScreenCast: true)
         let track = factory.videoTrack(with: source, trackId: id.uuidString)
         let frames = RoomVideoFrames(source: source)
+        frames.setHidden(shareHidden)
         let onEnded: (String?) -> Void = { [weak self] message in self?.captureWasInterrupted(id, message: message) }
 
         #if os(macOS)
         guard let window = captureWindowAnchor?.window, window.isVisible, window.windowNumber > 0 else {
             throw RoomMediaError.windowUnavailable
         }
-        let capture = RoomVisualCapture(windowNumber: window.windowNumber, frames: frames, onEnded: onEnded)
+        let capture = RoomVisualCapture(windowNumber: window.windowNumber, sourceRect: captureRect, frames: frames, onEnded: onEnded)
+        liveCapture = capture
         #else
         let capture = RoomVisualCapture(frames: frames, onEnded: onEnded)
         #endif
 
         captureID = id
+        liveFrames = frames
         interruptedCaptureID = nil
         do {
             try await screenShare.start(capture, publish: {
@@ -112,12 +122,31 @@ final class RoomMedia {
         try await screenShare.stop()
         if captureID == id {
             captureID = nil
+            liveFrames = nil
             screenShareActive = false
         }
     }
 
     func unpublishScreenShare() {
         screenShare.unpublish()
+    }
+
+    /// Sends nothing while hidden (the chooser is signing in), without
+    /// stopping the share. Sign-in pages never reach your partner.
+    func setScreenShareHidden(_ hidden: Bool) {
+        shareHidden = hidden
+        liveFrames?.setHidden(hidden)
+    }
+
+    /// The browsing area in the window's points, measured from its top-left
+    /// corner. The share shows only that part of the window; nil shows it all.
+    func setCaptureRect(_ rect: CGRect?) {
+        let rounded = rect.map { CGRect(x: $0.minX.rounded(), y: $0.minY.rounded(), width: $0.width.rounded(), height: $0.height.rounded()) }
+        guard rounded != captureRect else { return }
+        captureRect = rounded
+        #if os(macOS)
+        liveCapture?.setSourceRect(rounded)
+        #endif
     }
 
     func setMicrophoneEnabled(_ enabled: Bool) async throws {
@@ -178,6 +207,12 @@ final class RoomMedia {
         }
         renderedTrack = nil
         renderer = nil
+        remoteVideoSize = nil
+    }
+
+    func remoteVideoChanged(size: CGSize) {
+        guard size.width > 0, size.height > 0, size != remoteVideoSize else { return }
+        remoteVideoSize = size
     }
 
     func attachRemoteVideo(_ renderer: RoomVideoSurface) {

@@ -1,12 +1,15 @@
 import { AuthRequiredError, type WatchApi } from './api.ts';
+import type { ProviderBrowser, StartedTitle } from './browser.ts';
 import { RoomClock } from './clock.ts';
 import { Observable } from './observable.ts';
 import type { Timers } from './playback.ts';
 import {
   displayName, parseRoomEvent, playerDescription,
-  type Account, type Catalog, type CatalogItem, type IceServer, type MediaSignal,
+  type Account, type Catalog, type IceServer, type MediaSignal, type Platform,
   type RoomCommand, type RoomEvent, type RoomSnapshot, type RoomUser, type ShareState,
 } from './protocol.ts';
+import { homeUrl, providerById, servicesFor } from './providers.ts';
+import { TitleBrowser } from './titles.ts';
 
 // One partner's connection to the shared room. Mirrors
 // apple/Sources/RoomModel.swift, including its timings and messages.
@@ -35,6 +38,9 @@ export interface MediaPort {
   stopScreenShare(): Promise<void>;
   unpublishScreenShare(): void;
   setMicrophoneEnabled(enabled: boolean): Promise<void>;
+  // Sends nothing while hidden (the chooser is signing in), without
+  // stopping the share.
+  setScreenShareHidden(hidden: boolean): void;
   detachRemoteVideo(): void;
   disconnect(): Promise<void>;
 }
@@ -50,14 +56,18 @@ export interface PlaybackPort {
 export interface RoomSessionOptions {
   api: WatchApi;
   token: string;
-  pairId: string;
+  // Null for a room of your own, before pairing.
+  pairId: string | null;
   me: RoomUser;
-  partner: RoomUser;
+  partner: RoomUser | null;
   deviceId: string;
   instanceId: string;
+  platform: Platform;
   openSocket: OpenSocket;
   media: MediaPort;
   playback: PlaybackPort;
+  // This person's in-app browser. Its video is the one `playback` drives.
+  browser: ProviderBrowser;
   now: () => number;
   timers: Timers;
 }
@@ -74,9 +84,18 @@ function message(error: unknown): string {
 
 export class RoomSession extends Observable {
   readonly me: RoomUser;
-  readonly partner: RoomUser;
+  readonly partner: RoomUser | null;
+  readonly pairId: string | null;
+  // Called when a room of your own closes because you paired: the app opens
+  // the shared room instead.
+  onPaired?: () => void;
+  // Called when the pair ended (from either side): the app opens a room of
+  // your own.
+  onEnded?: () => void;
   readonly media: MediaPort;
   readonly playback: PlaybackPort;
+  readonly browser: ProviderBrowser;
+  readonly platform: Platform;
   snapshot: RoomSnapshot | null = null;
   catalog: Catalog | null = null;
   connected = false;
@@ -86,7 +105,6 @@ export class RoomSession extends Observable {
 
   private readonly api: WatchApi;
   private readonly token: string;
-  private readonly pairId: string;
   private readonly deviceId: string;
   private readonly instanceId: string;
   private readonly openSocket: OpenSocket;
@@ -103,6 +121,7 @@ export class RoomSession extends Observable {
   private reconnectTimer: unknown = null;
   private tickTimer: unknown = null;
   private catalogLoading = false;
+  private titleBrowser: TitleBrowser | null = null;
   private signals: MediaSignal[] = [];
   private deliveringSignals = false;
   private mediaPrepared = false;
@@ -118,6 +137,14 @@ export class RoomSession extends Observable {
   private captureStart: Promise<void> | null = null;
   private captureStop: Promise<void> | null = null;
   private leaving = false;
+  private helloSocket: SocketLike | null = null;
+  // The chooser turned the share off (or it failed) while browsing this
+  // service: don't start it again until they move on.
+  private shareDeclined: string | null = null;
+  private localHidden = false;
+  private sentHidden: string | null = null;
+  // The private sign-in sheet is open over the room.
+  private privateBrowsing = false;
 
   constructor(options: RoomSessionOptions) {
     super();
@@ -131,8 +158,34 @@ export class RoomSession extends Observable {
     this.openSocket = options.openSocket;
     this.media = options.media;
     this.playback = options.playback;
+    this.browser = options.browser;
+    this.platform = options.platform;
     this.now = options.now;
     this.timers = options.timers;
+
+    // Pressing play on a title is the choice.
+    this.browser.onStarted = (started) => {
+      const room = this.snapshot;
+      if (room && this.isLead && room.phase === 'browsing' && this.browser.providerId === room.provider) this.choose(started);
+    };
+    // The service's own controls work for both of you.
+    this.browser.onUserAction = ({ op, positionMs }) => {
+      const room = this.snapshot;
+      if (!room || room.phase !== 'playback' || !room.item) return;
+      if (op === 'seek') this.seek(positionMs);
+      else this.command(op);
+    };
+    this.browser.onSignin = () => {
+      this.syncShareHidden();
+      this.changed();
+    };
+    // The service went on to another title while you watch (the next
+    // episode): you both go on to it.
+    this.browser.onMovedOn = ({ url, title }) => {
+      const room = this.snapshot;
+      if (!room || room.phase !== 'playback' || !room.item || this.browser.providerId !== room.item.provider) return;
+      this.send({ type: 'select', revision: room.revision, url, title, positionMs: 0 });
+    };
 
     this.playback.onReport = (command) => this.send(command);
     this.media.onSignal = (signal) => {
@@ -154,25 +207,77 @@ export class RoomSession extends Observable {
   }
 
   get isLead(): boolean { return this.snapshot?.leaderId === this.me.id; }
-  get partnerOnline(): boolean { return this.snapshot?.players[this.partner.id]?.online === true; }
+  get solo(): boolean { return this.partner === null; }
+  get partnerOnline(): boolean {
+    return this.partner !== null && this.snapshot?.players[this.partner.id]?.online === true;
+  }
   get microphone(): boolean { return this.media.microphoneEnabled; }
+
+  // The film is held because your partner dropped out mid-film. Pressing
+  // play keeps watching without them; they rejoin at the same moment.
+  get waitingForPartner(): boolean {
+    const room = this.snapshot;
+    const partner = this.partner;
+    if (!room || !partner || this.partnerOnline || room.phase !== 'playback') return false;
+    return room.timeline.intent && !room.timeline.playing && (room.awaiting ?? []).includes(partner.id);
+  }
+
+  // The service being browsed or watched.
+  get serviceName(): string {
+    return providerById(this.snapshot?.provider)?.name ?? 'the service';
+  }
 
   get status(): string {
     if (!this.connected) return 'Connecting to your room';
     const room = this.snapshot;
-    if (!room) return 'Waiting for your room';
-    const partnerName = displayName(this.partner);
-    if (!this.partnerOnline) return `Waiting for ${partnerName}`;
+    if (!room) return 'Opening your room';
+    const partnerName = this.partner ? displayName(this.partner) : null;
+    const together = this.partnerOnline;
     if (room.phase === 'closingShare') return 'Stopping screen share';
-    if (room.phase === 'browsing') return this.isLead ? 'You’re browsing' : `${partnerName} is browsing`;
-    const blocked = room.members.find((member) => room.players[member.id]?.status === 'blocked');
-    if (blocked) {
-      const who = blocked.id === this.me.id ? 'You' : displayName(blocked);
-      return `${who} · ${playerDescription(room.players[blocked.id])}`;
+    if (room.phase === 'lobby') {
+      if (partnerName && !together) return `${partnerName} isn’t here yet`;
+      return 'Pick a service to start';
     }
-    if (room.timeline.playing && this.clock.serverTime(this.now()) < room.timeline.anchorMs) return 'Starting together';
-    if (room.timeline.playing) return 'Watching together';
-    if (room.timeline.intent) return 'Waiting for both players';
+    if (room.phase === 'browsing') {
+      if (this.isLead) return `You’re choosing on ${this.serviceName}`;
+      const chooser = room.members.find((member) => member.id === room.leaderId);
+      const name = chooser ? displayName(chooser) : partnerName ?? 'Your partner';
+      return room.share.hidden ? `${name} is signing in` : `${name} is choosing on ${this.serviceName}`;
+    }
+    // A device that can't play the service doesn't hold the film.
+    const cantWatch = (id: string) => room.players[id]?.status === 'blocked' && room.players[id]?.reason === 'unavailable';
+    const provider = providerById(room.item?.provider ?? room.provider);
+    if (cantWatch(this.me.id)) {
+      const why = provider?.platforms.length === 1 && provider.platforms[0] === 'mac'
+        ? `${this.serviceName} plays on Mac for now` : `${this.serviceName} can’t play on this device yet`;
+      return together && partnerName ? `${why}. ${partnerName} is watching.` : `${why}.`;
+    }
+    const waiting = room.members.find((member) => {
+      const player = room.players[member.id];
+      if (cantWatch(member.id)) return false;
+      return player?.online && (player.status === 'blocked' || (player.status === 'buffering' && player.reason === 'ad'));
+    });
+    if (waiting) {
+      const player = room.players[waiting.id];
+      const mine = waiting.id === this.me.id;
+      if (player.reason === 'signin') return mine ? 'Sign in to keep watching' : `${displayName(waiting)} is signing in`;
+      if (player.reason === 'ad') return mine ? 'Your ad is playing' : `${displayName(waiting)} is watching an ad`;
+      return `${mine ? 'You' : displayName(waiting)}: ${playerDescription(player)}`;
+    }
+    if (room.timeline.playing && this.clock.serverTime(this.now()) < room.timeline.anchorMs) return together ? 'Starting together' : 'Starting';
+    if (room.timeline.playing) {
+      if (this.partner && together && cantWatch(this.partner.id)) {
+        const platform = room.devices?.[this.partner.id]?.platform;
+        const device = platform === 'android' ? 'phone' : platform === 'ios' ? 'iPad' : 'device';
+        return `Watching. ${partnerName} can’t play ${this.serviceName} on their ${device}`;
+      }
+      if (together) return 'Watching together';
+      return partnerName ? `Watching. ${partnerName} can join any time` : 'Watching';
+    }
+    if (room.timeline.intent) {
+      if (this.waitingForPartner) return `${partnerName} lost connection`;
+      return together ? 'Getting you both ready' : 'Getting ready';
+    }
     return 'Paused';
   }
 
@@ -232,6 +337,7 @@ export class RoomSession extends Observable {
   stopSharing(): void {
     const share = this.snapshot?.share;
     if (!share) return;
+    this.shareDeclined = this.shareKey();
     if (share.status === 'stopping') this.finishSharing(share);
     else this.send({ type: 'shareStop', shareId: share.id });
   }
@@ -242,10 +348,51 @@ export class RoomSession extends Observable {
     this.send({ type, revision });
   }
 
-  choose(item: CatalogItem): void {
+  // Opens a service from the lobby, making you the chooser.
+  openService(provider: string): void {
     const revision = this.snapshot?.revision;
     if (revision === undefined) return;
-    this.send({ type: 'select', revision, itemId: item.id });
+    this.error = null;
+    this.send({ type: 'open', revision, activity: 'watch', provider });
+    this.changed();
+  }
+
+  // Picks a title from the cards: opens its service and starts it for both
+  // of you, from the lobby.
+  chooseTitle(provider: string, url: string, title: string): void {
+    this.error = null;
+    this.send({ type: 'choose', provider, url, title, positionMs: 0 });
+    this.changed();
+  }
+
+  // The cards screen's titles, made on first use.
+  get titles(): TitleBrowser {
+    this.titleBrowser ??= new TitleBrowser(this.api, this.token);
+    return this.titleBrowser;
+  }
+
+  // Chooses the title the chooser started, from where their player was.
+  choose(started: StartedTitle): void {
+    const revision = this.snapshot?.revision;
+    if (revision === undefined) return;
+    this.send({ type: 'select', revision, url: started.url, title: started.title, positionMs: Math.round(Math.max(0, started.positionMs)) });
+  }
+
+  // The private sign-in sheet is open: it's never shared, so a share that
+  // starts or runs meanwhile is hidden.
+  setPrivateBrowsing(open: boolean): void {
+    if (this.privateBrowsing === open) return;
+    this.privateBrowsing = open;
+    this.syncShareHidden();
+    this.changed();
+  }
+
+  backToServices(): void {
+    this.command('return');
+  }
+
+  letPartnerChoose(): void {
+    this.command('pass');
   }
 
   seek(ms: number): void {
@@ -331,10 +478,18 @@ export class RoomSession extends Observable {
     this.changed();
     const allowed = await this.refreshAccess();
     if (!this.active || this.socket !== null || this.reconnectTimer !== null) return;
-    if (!allowed) {
+    if (allowed === 'paired') {
+      this.error = null;
+      this.running = false;
+      this.changed();
+      this.onPaired?.();
+      return;
+    }
+    if (allowed === 'ended') {
       this.error = 'Room access ended. Go back and check your partner connection.';
       this.running = false;
       this.changed();
+      this.onEnded?.();
       return;
     }
     this.failures += 1;
@@ -347,12 +502,13 @@ export class RoomSession extends Observable {
     this.reconnectTimer = this.timers.setTimeout(() => this.connect(false), 500 * 2 ** (this.failures - 1));
   }
 
-  private async refreshAccess(): Promise<boolean> {
+  private async refreshAccess(): Promise<'allowed' | 'paired' | 'ended'> {
     try {
       const account = await this.api.request<Account>('v1/account', { token: this.token });
-      return account.pairId === this.pairId;
+      if (account.pairId === this.pairId) return 'allowed';
+      return this.pairId === null ? 'paired' : 'ended';
     } catch (error) {
-      return !(error instanceof AuthRequiredError);
+      return error instanceof AuthRequiredError ? 'ended' : 'allowed';
     }
   }
 
@@ -372,6 +528,9 @@ export class RoomSession extends Observable {
         if (previous && previous.mediaGeneration !== room.mediaGeneration) this.disconnectMedia();
         this.snapshot = room;
         this.ownsShare = event.ownsShare === true;
+        this.sayHello();
+        if (room.phase === 'lobby') this.shareDeclined = null;
+        this.syncBrowser(room);
         if (this.ownsShare && !room.share.acknowledged.includes(this.me.id)) {
           this.waitingForShareReply = false;
           this.unconfirmedShare = room.share.id;
@@ -384,6 +543,8 @@ export class RoomSession extends Observable {
         if (this.partnerOnline) this.ensureMedia();
         else if (this.mediaPrepared || this.mediaConnection) this.disconnectMedia();
         this.updateSharing(room.share);
+        this.autoShare(room);
+        this.syncShareHidden();
         break;
       }
       case 'pong': {
@@ -400,6 +561,7 @@ export class RoomSession extends Observable {
       }
       case 'error': {
         this.error = event.error;
+        if (this.waitingForShareReply) this.shareDeclined = this.shareKey();
         if (this.snapshot?.share.status !== 'starting') {
           this.requestedShare = false;
           this.waitingForShareReply = false;
@@ -408,6 +570,59 @@ export class RoomSession extends Observable {
       }
     }
     this.changed();
+  }
+
+  private sayHello(): void {
+    if (!this.socket || this.helloSocket === this.socket) return;
+    this.helloSocket = this.socket;
+    this.send({ type: 'hello', platform: this.platform, providers: servicesFor(this.platform).map(({ id }) => id) });
+  }
+
+  // The chooser's browser shows the service while choosing; everyone's shows
+  // the title while watching. The partner watches the share instead of
+  // browsing, and the lobby has no browser.
+  private syncBrowser(room: RoomSnapshot): void {
+    const browser = this.browser;
+    if (room.phase === 'browsing' && this.isLead) {
+      const provider = providerById(room.provider);
+      if (!provider) return;
+      if (browser.providerId !== provider.id) browser.open(provider, homeUrl(provider, this.api.base, this.platform), 'browse');
+    } else if (room.phase === 'playback' && room.item) {
+      const provider = providerById(room.item.provider);
+      // A service this device can't play isn't opened: the room says why.
+      if (!provider || !browser.canPlay(provider.id)) browser.close();
+      else if (browser.providerId !== provider.id) browser.open(provider, room.item.url, 'watch');
+    } else if (room.phase === 'lobby' || room.phase === 'browsing') {
+      browser.close();
+    }
+  }
+
+  private shareKey(): string | null {
+    const room = this.snapshot;
+    return room && room.phase !== 'lobby' ? `${room.leaderId}|${room.provider}` : null;
+  }
+
+  // Your partner sees what you're choosing as soon as you start browsing.
+  private autoShare(room: RoomSnapshot): void {
+    if (!this.isLead || room.phase !== 'browsing' || !this.partnerOnline || room.share.status !== 'off') return;
+    if (this.waitingForShareReply || this.captureStart || this.captureStop || this.leaving) return;
+    if (this.shareDeclined !== null && this.shareDeclined === this.shareKey()) return;
+    this.startSharing();
+  }
+
+  // Sign-in pages stay private: the share goes blank until they're done.
+  private syncShareHidden(): void {
+    const room = this.snapshot;
+    const hidden = (this.browser.signin || this.privateBrowsing) && room?.phase === 'browsing' && this.isLead;
+    if (hidden !== this.localHidden) {
+      this.localHidden = hidden;
+      this.media.setScreenShareHidden(hidden);
+    }
+    if (!room || !this.ownsShare || (room.share.status !== 'starting' && room.share.status !== 'live')) return;
+    const key = `${room.share.id}:${hidden}`;
+    if (room.share.hidden === hidden || this.sentHidden === key) return;
+    this.sentHidden = key;
+    this.send({ type: 'shareHidden', shareId: room.share.id, hidden });
   }
 
   private disconnectRoom(): void {
@@ -456,14 +671,15 @@ export class RoomSession extends Observable {
   }
 
   private ensureMedia(): void {
-    if (this.mediaConnection || this.mediaPrepared || !this.partnerOnline) return;
+    const partner = this.partner;
+    if (this.mediaConnection || this.mediaPrepared || !partner || !this.partnerOnline) return;
     const epoch = this.mediaEpoch;
     this.mediaConnection = (async () => {
       try {
         const relay = await this.api.request<{ iceServers: IceServer[] }>('v1/room/relay', { method: 'POST', token: this.token });
         if (epoch !== this.mediaEpoch) return;
         this.signalGeneration = this.snapshot?.mediaGeneration ?? null;
-        await this.media.connect(relay.iceServers, this.me.id < this.partner.id);
+        await this.media.connect(relay.iceServers, this.me.id < partner.id);
         if (epoch !== this.mediaEpoch) return;
         this.mediaPrepared = true;
         await this.flushSignals();

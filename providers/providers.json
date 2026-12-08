@@ -1,0 +1,59 @@
+{
+  "providers": [
+    {
+      "id": "netflix",
+      "name": "Netflix",
+      "accent": "#E50914",
+      "home": "https://www.netflix.com/browse",
+      "hosts": ["netflix.com"],
+      "watch": ["^/watch/(\\d+)"],
+      "platforms": ["mac"]
+    },
+    {
+      "id": "youtube",
+      "name": "YouTube",
+      "accent": "#FF3B30",
+      "home": "https://www.youtube.com/",
+      "hosts": ["youtube.com"],
+      "watch": ["^/watch\\?(?:.*&)?v=([A-Za-z0-9_-]{11})"],
+      "platforms": ["mac", "android"],
+      "android": { "userAgent": "mobile", "home": "https://m.youtube.com/", "privateSignin": false }
+    },
+    {
+      "id": "crunchyroll",
+      "name": "Crunchyroll",
+      "accent": "#F47521",
+      "home": "https://www.crunchyroll.com/",
+      "hosts": ["crunchyroll.com"],
+      "watch": ["^/(?:[a-z]{2}(?:-[a-z]{2})?/)?watch/([A-Z0-9]{6,})"],
+      "platforms": ["mac", "android"],
+      "android": { "userAgent": "desktop" }
+    },
+    {
+      "id": "prime",
+      "name": "Prime Video",
+      "accent": "#1A98FF",
+      "home": "https://www.primevideo.com/",
+      "hosts": ["primevideo.com", "amazon.com", "amazon.co.uk", "amazon.de", "amazon.in", "amazon.co.jp", "amazon.ca", "amazon.com.au", "amazon.fr", "amazon.it", "amazon.es", "amazon.com.br", "amazon.com.mx"],
+      "watch": [
+        "^/(?:region/[a-z]+/)?(?:-/[a-z]{2}/)?detail/(amzn1\\.dv\\.gti\\.[0-9a-f-]{36}|[A-Za-z0-9]{6,})",
+        "^/gp/video/detail/(amzn1\\.dv\\.gti\\.[0-9a-f-]{36}|[A-Za-z0-9]{6,})",
+        "^/(?:[^/]+/)?dp/(amzn1\\.dv\\.gti\\.[0-9a-f-]{36}|[A-Za-z0-9]{10})"
+      ],
+      "signin": ["^/ap/"],
+      "selectOnPlay": true,
+      "platforms": ["mac", "android"],
+      "android": { "userAgent": "desktop" }
+    },
+    {
+      "id": "sample",
+      "name": "Sample film",
+      "accent": "#E9C98F",
+      "home": "/sample/",
+      "hosts": [],
+      "watch": ["^/sample/watch/([a-z0-9-]+)$"],
+      "platforms": ["mac", "android"],
+      "sample": true
+    }
+  ]
+}

@@ -16,6 +16,7 @@ settings:
     MARKETING_VERSION: 0.1.0
     CURRENT_PROJECT_VERSION: 1
     CODE_SIGN_STYLE: Automatic
+    ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
     COUPLE_HOSTED_API_URL: 'https://couple-watch-room.sourav-das120699.workers.dev'
   configs:
     Debug:
@@ -29,6 +30,11 @@ targetTemplates:
       - path: Core
       - path: Sources
       - path: Resources
+        buildPhase: resources
+      # The shared service list and player bridge (see providers/).
+      - path: ../providers/bridge.js
+        buildPhase: resources
+      - path: ../providers/providers.json
         buildPhase: resources
     dependencies:
       - package: LiveKitWebRTC
@@ -46,6 +52,7 @@ targets:
       path: Config/Mac-Info.plist
       properties:
         CFBundleDisplayName: Couple Room
+        CFBundleName: Couple Room
         CoupleAPIURL: $(COUPLE_API_URL)
         LSApplicationCategoryType: public.app-category.entertainment
         NSMicrophoneUsageDescription: Turn on your microphone to talk to your partner in the room.

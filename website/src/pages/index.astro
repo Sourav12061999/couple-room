@@ -7,56 +7,120 @@ import '../../styles.css';
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="theme-color" content="#171827" />
-    <meta name="description" content="Download Couple Room, a private watch room for two on Mac and Android." />
-    <title>Download Couple Room</title>
+    <meta name="theme-color" content="#1D1322" />
+    <meta name="description" content="Couple Room is a private movie room for the two of you. Watch Netflix, YouTube, Crunchyroll and Prime Video in sync on both screens, each on your own account, with chat and voice, on Mac and Android." />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <title>Couple Room: movie nights for two</title>
   </head>
   <body>
     <div class="site" id="top">
       <header class="masthead">
-        <a class="wordmark" href="#top"><span class="room-mark" aria-hidden="true"></span>Couple Room</a>
+        <a class="wordmark" href="#top" aria-label="Couple Room, back to top">
+          <span class="rings" aria-hidden="true"><span></span><span></span></span>
+          Couple Room
+        </a>
+        <a class="masthead-link" href="#tickets">Download</a>
       </header>
 
       <main>
         <section class="hero" aria-labelledby="hero-title">
-          <div class="hero-copy">
-            <h1 id="hero-title">Movie night,<br />together.</h1>
-            <p>A private watch room for two. Pick a video together and keep it in sync on your own screens.</p>
-            <a class="button button-primary" href="#downloads">Get the app <span aria-hidden="true">↓</span></a>
+          <div class="beam" aria-hidden="true"></div>
+          <h1 id="hero-title" class="hero-title">Save me a seat.</h1>
+          <p class="hero-lede">
+            A private movie room for the two of you. Your film plays in sync on both screens, wherever you each are tonight.
+          </p>
+
+          <div class="row" aria-hidden="true">
+            <div class="seat seat-you">
+              <span class="backrest"></span>
+              <span class="cushion"></span>
+              <span class="seat-name">You</span>
+              <span class="seat-state">Here</span>
+            </div>
+            <div class="row-middle">
+              <span class="rings rings-row"><span></span><span></span></span>
+              <span class="together">Watching together</span>
+            </div>
+            <div class="seat seat-partner">
+              <span class="backrest"></span>
+              <span class="cushion"></span>
+              <span class="seat-name">Your partner</span>
+              <span class="seat-state"><span class="state-before">On the way</span><span class="state-after">Here</span></span>
+            </div>
           </div>
-          <div class="sync-view" aria-hidden="true">
-            <div class="sync-row"><span>You</span><span>Playing</span></div>
-            <div class="playhead"><span class="progress progress-you"></span></div>
-            <div class="shared-time">00:42</div>
-            <div class="playhead"><span class="progress progress-partner"></span></div>
-            <div class="sync-row"><span>Your partner</span><span>Playing</span></div>
+
+          <div class="hero-actions">
+            <a class="button button-primary" href="#tickets">Download the app</a>
+            <a class="button button-quiet" href="#evening">See how it works</a>
           </div>
         </section>
 
-        <section class="download-section" id="downloads" aria-labelledby="download-title">
-          <h2 id="download-title">Download Couple Room</h2>
-          <div class="platforms">
-            <article class="platform">
-              <div class="device device-mac" aria-hidden="true"></div>
-              <div class="platform-copy">
-                <h3>Mac</h3>
-                <p class="requirement">macOS 14 or later</p>
+        <section class="evening" id="evening" aria-labelledby="evening-title">
+          <h2 id="evening-title" class="section-title">How a movie night goes</h2>
+          <ol class="steps">
+            <li class="step">
+              <span class="step-number" aria-hidden="true">1</span>
+              <h3>Get the app</h3>
+              <p>Each of you installs Couple Room on your own Mac or Android phone and signs in with your email.</p>
+            </li>
+            <li class="step">
+              <span class="step-number" aria-hidden="true">2</span>
+              <h3>Save a seat</h3>
+              <p>Invite your partner by email. Your room opens straight away, so you can start without waiting for them.</p>
+            </li>
+            <li class="step">
+              <span class="step-number" aria-hidden="true">3</span>
+              <h3>Pick something together</h3>
+              <p>Open Netflix, YouTube, Crunchyroll or Prime Video in your room. One of you browses while the other sees their screen, then presses play to choose.</p>
+            </li>
+            <li class="step">
+              <span class="step-number" aria-hidden="true">4</span>
+              <h3>Watch together</h3>
+              <p>It starts on both screens at the same moment, each on your own account. Pause, skip back, talk and send messages, and it happens for you both.</p>
+            </li>
+          </ol>
+        </section>
+
+        <section class="promise" aria-labelledby="promise-title">
+          <h2 id="promise-title" class="promise-title">Two seats, and nobody else in the room.</h2>
+          <p class="promise-copy">
+            Only the two of you can enter your room. Your chat and voice stay between you, and if one of you loses connection, the film waits for you both.
+          </p>
+        </section>
+
+        <section class="tickets" id="tickets" aria-labelledby="tickets-title">
+          <h2 id="tickets-title" class="section-title">One ticket each</h2>
+          <p class="section-lede">You each install Couple Room on your own device. A Mac and an Android phone can watch together. Netflix plays on Mac for now.</p>
+          <div class="ticket-pair">
+            <article class="ticket">
+              <div class="ticket-main">
+                <h3 class="ticket-title">Mac</h3>
+                <p class="ticket-requirement">macOS 14 or later, Apple silicon or Intel</p>
+                <a class="button button-primary" href="/downloads/mac" download>Download for Mac</a>
+                <p class="ticket-note">Double-click the disk image and drag Couple Room to Applications. The first time you open it, macOS blocks it because it isn’t notarized: open <strong>System Settings › Privacy &amp; Security</strong> and choose <strong>Open Anyway</strong>.</p>
               </div>
-              <a class="button button-primary" href="/downloads/mac" download>Download for Mac</a>
-              <p class="download-note">Double-click the disk image and drag Couple Room to Applications. The first time you open it, macOS blocks it because it isn’t notarized: open <strong>System Settings › Privacy &amp; Security</strong> and choose <strong>Open Anyway</strong>.</p>
+              <div class="ticket-stub" aria-hidden="true"><span>Admit one</span></div>
             </article>
-            <article class="platform">
-              <div class="device device-android" aria-hidden="true"></div>
-              <div class="platform-copy">
-                <h3>Android</h3>
-                <p class="requirement">Android 7 or later on a 64-bit phone</p>
+            <article class="ticket">
+              <div class="ticket-main">
+                <h3 class="ticket-title">Android</h3>
+                <p class="ticket-requirement">Android 7 or later on a 64-bit phone</p>
+                <a class="button button-primary" href="/downloads/android" download>Download for Android</a>
+                <p class="ticket-note">Open the downloaded APK. If Android asks, allow your browser to <strong>install unknown apps</strong>, then tap <strong>Install</strong>.</p>
               </div>
-              <a class="button button-primary" href="/downloads/android" download>Download for Android</a>
-              <p class="download-note">Open the downloaded APK. If Android asks, allow your browser to <strong>install unknown apps</strong>, then tap <strong>Install</strong>.</p>
+              <div class="ticket-stub" aria-hidden="true"><span>Admit one</span></div>
             </article>
           </div>
         </section>
       </main>
+
+      <footer class="footer">
+        <span class="wordmark wordmark-small">
+          <span class="rings" aria-hidden="true"><span></span><span></span></span>
+          Couple Room
+        </span>
+        <p>A private movie room for two.</p>
+      </footer>
     </div>
   </body>
 </html>

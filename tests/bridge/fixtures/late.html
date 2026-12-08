@@ -1,0 +1,23 @@
+<!doctype html>
+<html><head><title>Late page</title>
+<style>
+  body { margin: 0; background: #222; color: #fff; font: 16px sans-serif; }
+  .layout { display: flex; gap: 24px; padding: 24px; }
+  .column { width: 640px; }
+  .wrap { position: relative; width: 640px; height: 360px; background: #000; }
+  .wrap video { width: 100%; height: 100%; display: block; }
+</style></head>
+<body>
+<div class="layout">
+  <div class="column" id="column">
+    <div class="wrap" id="wrap"><video id="v" src="/clip.webm" muted playsinline preload="auto"></video></div>
+    <div id="below"></div>
+  </div>
+</div>
+<script>
+  // The page fills in below the player a moment after the film is found.
+  document.getElementById('v').addEventListener('loadeddata', () => setTimeout(() => {
+    document.getElementById('below').innerHTML = '<h1 id="title">Episode title</h1><div style="height:600px;background:#444">Comments</div>';
+  }, 700));
+</script>
+</body></html>
