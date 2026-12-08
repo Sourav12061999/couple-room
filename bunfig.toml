@@ -1,3 +1,4 @@
-# Bun runs the Worker unit tests only. mobile/ has its own Jest suite.
+# Bun runs the Worker unit tests only (tests/*.test.ts). mobile/ has its own
+# Jest suite, and tests/bridge needs a browser: npm run test:bridge.
 [test]
 root = "./tests"

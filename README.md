@@ -136,7 +136,7 @@ Then repeat with the real services, each person signed in to their own account. 
 ## Headless checks
 
 ```sh
-bun test
+bun test tests/*.test.ts
 npm run check
 npm run test:cloudflare
 npm run test:bridge

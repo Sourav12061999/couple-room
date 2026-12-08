@@ -11,7 +11,7 @@
     "db:migrate:local": "cf d1 migrations apply \"${COUPLE_D1_DATABASE_ID:-00000000-0000-4000-8000-000000000000}\" --local --dir migrations",
     "build": "cf build",
     "check": "tsc --noEmit",
-    "test": "bun test",
+    "test": "bun test tests/*.test.ts",
     "test:cloudflare": "npm run build && node --test tests/cloudflare-runtime.integration.ts tests/mobile-core.integration.ts",
     "test:bridge": "node --test tests/bridge/bridge.test.mjs",
     "providers": "node tools/build-providers.mjs"

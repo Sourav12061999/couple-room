@@ -25,7 +25,8 @@ jobs:
           bun-version: '1.2.11'
       - run: npm ci
       - run: npm run check
-      - run: bun test
+      # The Worker unit tests. The bridge tests drive a browser: npm run test:bridge.
+      - run: bun test tests/*.test.ts
       - run: npm run test:cloudflare
       - working-directory: website
         run: |
