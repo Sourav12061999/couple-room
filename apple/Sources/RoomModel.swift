@@ -18,6 +18,15 @@ final class RoomModel {
     private(set) var connected = false
     private(set) var ownsShare = false
     private(set) var mediaNeedsReconnect = false
+    /// Hearts your partner has sent this visit; the screen floats one for each.
+    private(set) var heartsReceived = 0
+    /// Your partner's messages you haven't read, the newest one while it is
+    /// still being shown, and your partner arriving.
+    private(set) var unread = 0
+    private(set) var peek: ChatMessage?
+    private(set) var arrival = false
+    /// The services you've signed in to, kept on this Mac between launches.
+    private(set) var connectedServices: Set<String>
     var microphone: Bool { media.microphoneEnabled }
     var error: String?
     /// Called when a room of your own closes because you paired; the app
@@ -53,6 +62,11 @@ final class RoomModel {
     private var unconfirmedShare: Int?
     private var leaving = false
     private var helloSocket: URLSessionWebSocketTask?
+    private var helloKey: String?
+    private let memory = DeviceMemory()
+    private var chatVisible = false
+    @ObservationIgnored private var peekTask: Task<Void, Never>?
+    @ObservationIgnored private var arrivalTask: Task<Void, Never>?
     /// The chooser turned the share off (or it failed) while browsing this
     /// service: don't start it again until they move on.
     private var shareDeclined: String?
@@ -68,6 +82,7 @@ final class RoomModel {
         self.me = me
         self.partner = partner
         self.deviceId = deviceId
+        connectedServices = Set(memory.connected)
         browser = ProviderBrowser(apiBase: api.base.absoluteString)
         playback = RoomPlayback(video: browser)
         // Pressing play on a title is the choice.
@@ -118,6 +133,31 @@ final class RoomModel {
     var waitingForPartner: Bool {
         guard let snapshot, let partner, !partnerOnline, snapshot.phase == "playback" else { return false }
         return snapshot.timeline.intent && !snapshot.timeline.playing && (snapshot.awaiting ?? []).contains(partner.id)
+    }
+
+    /// What each of you would watch, and the one you both picked.
+    var myPicks: [PickedTitle] { snapshot?.picks?[me.id] ?? [] }
+    var partnerPicks: [PickedTitle] { partner.flatMap { snapshot?.picks?[$0.id] } ?? [] }
+    var match: PickedTitle? { snapshot?.match }
+    func picked(_ id: String) -> PickState? { Picks.state(of: id, mine: myPicks, theirs: partnerPicks) }
+
+    /// The film has played to its end: time to say what you thought of it.
+    var finished: Bool { snapshot?.phase == "playback" && snapshot?.finished == true }
+    var myRating: Int { snapshot?.ratings?[me.id] ?? 0 }
+    /// Nil until you have rated: it stays hidden until then.
+    var partnerRating: Int? { partner.flatMap { snapshot?.ratings?[$0.id] } }
+    var partnerRated: Bool { partner.map { snapshot?.rated?.contains($0.id) == true } ?? false }
+
+    /// Whether you can watch a service: it needs no account, or you've signed in.
+    func connectedTo(_ id: String) -> Bool {
+        providers.provider(id)?.account == false || connectedServices.contains(id)
+    }
+
+    /// Whether your partner can: what their device says it has signed in to.
+    /// Nil until their device has said anything.
+    func partnerConnectedTo(_ id: String) -> Bool? {
+        guard let device = partnerDevice?.device else { return nil }
+        return (device.connected ?? device.providers).contains(id)
     }
 
     /// The room server, for the sample's pages.
@@ -325,9 +365,12 @@ final class RoomModel {
             clock.seed(server: serverTime, received: uptime)
             lastPong = uptime
             if !connected { connected = true; error = nil; waitingForShareReply = false }
-            if let previous = snapshot, previous.mediaGeneration != room.mediaGeneration { disconnectMedia() }
+            let previous = snapshot
+            if let previous, previous.mediaGeneration != room.mediaGeneration { disconnectMedia() }
             snapshot = room
             ownsShare = event.ownsShare == true
+            notice(previous: previous, room: room)
+            learnServices(room)
             sayHello()
             if room.phase == "lobby" { shareDeclined = nil }
             syncBrowser(room)
@@ -348,6 +391,8 @@ final class RoomModel {
             guard let sent = event.at, let serverTime = event.serverTime else { return }
             lastPong = uptime
             clock.observe(server: serverTime, sent: sent, received: lastPong)
+        case "heart":
+            heartsReceived += 1
         case "signal":
             guard let signal = event.signal, event.mediaGeneration == snapshot?.mediaGeneration else { return }
             signals.append(signal)
@@ -361,10 +406,77 @@ final class RoomModel {
         }
     }
 
+    /// Tells the room what this Mac can play and which services you're signed
+    /// in to, again whenever that changes.
     private func sayHello() {
-        guard let socket, helloSocket !== socket else { return }
+        guard let socket else { return }
+        let services = providers.servicesFor(platform)
+        let connected = services.filter { connectedTo($0.id) }.map(\.id)
+        let zone = TimeZone.current.identifier
+        let key = (connected.sorted() + [zone]).joined(separator: ",")
+        guard helloSocket !== socket || helloKey != key else { return }
         helloSocket = socket
-        send(RoomCommand(type: "hello", platform: platform, providers: providers.servicesFor(platform).map(\.id)))
+        helloKey = key
+        send(RoomCommand(type: "hello", platform: platform, providers: services.map(\.id), connected: connected, tz: zone))
+    }
+
+    /// A service that plays for you is one you're signed in to; one that
+    /// asks you to sign in isn't.
+    private func learnServices(_ room: RoomSnapshot) {
+        guard room.phase == "playback", let item = room.item, let provider = providers.provider(item.provider),
+              provider.account, let mine = room.players[me.id] else { return }
+        if mine.status == "ready" { setServiceConnected(provider.id, true) }
+        else if mine.status == "blocked" && mine.reason == "signin" { setServiceConnected(provider.id, false) }
+    }
+
+    /// Marks a service as signed in to (or not), and tells the room.
+    func setServiceConnected(_ id: String, _ on: Bool) {
+        guard memory.setConnected(id, on) else { return }
+        connectedServices = Set(memory.connected)
+        sayHello()
+    }
+
+    private var roomKey: String { pairId ?? "solo" }
+
+    private func markRead(_ room: RoomSnapshot?) {
+        guard let last = room?.messages.last else { return }
+        memory.markRead(room: roomKey, messageId: last.id)
+    }
+
+    /// Your partner's new messages, and their arrival, as short alerts.
+    private func notice(previous: RoomSnapshot?, room: RoomSnapshot) {
+        guard let partner else { return }
+        let alert = { (messages: [ChatMessage]) in messages.map { AlertMessage(id: $0.id, userId: $0.userId) } }
+        guard let previous else {
+            // The first look at the room: notes left while you were away.
+            if chatVisible { markRead(room) }
+            else if let waiting = MessageAlerts.waiting(in: alert(room.messages), me: me.id, lastRead: memory.lastRead(room: roomKey)) { unread = waiting }
+            return
+        }
+        let fresh = MessageAlerts.fresh(previous: alert(previous.messages), current: alert(room.messages), me: me.id)
+        if let last = fresh.last.flatMap({ note in room.messages.first { $0.id == note.id } }) {
+            if chatVisible {
+                markRead(room)
+            } else {
+                unread += fresh.count
+                peek = last
+                hold(&peekTask) { $0.peek = nil }
+            }
+        }
+        if previous.players[partner.id]?.online == false && room.players[partner.id]?.online == true {
+            arrival = true
+            hold(&arrivalTask) { $0.arrival = false }
+        }
+    }
+
+    /// Runs `clear` after a few seconds, replacing any earlier wait.
+    private func hold(_ task: inout Task<Void, Never>?, clear: @escaping (RoomModel) -> Void) {
+        task?.cancel()
+        task = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(5))
+            guard !Task.isCancelled, let self else { return }
+            clear(self)
+        }
     }
 
     /// The chooser's browser shows the service while choosing; everyone's
@@ -582,9 +694,40 @@ final class RoomModel {
 
     /// Picks a title from the cards: opens its service and starts it for both
     /// of you, from the lobby.
-    func chooseTitle(provider: String, url: String, title: String) {
+    func chooseTitle(provider: String, url: String, title: String, titleId: String? = nil) {
         error = nil
-        send(RoomCommand(type: "choose", positionMs: 0, provider: provider, url: url, title: title))
+        send(RoomCommand(type: "choose", positionMs: 0, provider: provider, url: url, title: title, titleId: titleId))
+    }
+
+    /// Would you watch this? Tap again to take it back. When you both say
+    /// yes it's a match.
+    func togglePick(_ card: TitleCard) {
+        let mine = picked(card.id)?.isMine == true
+        send(RoomCommand(type: "pick", title: card.title, id: card.id, kind: card.kind, poster: card.poster, picked: !mine))
+    }
+
+    func rate(_ stars: Int) {
+        send(RoomCommand(type: "rate", stars: stars))
+    }
+
+    func sendHeart() {
+        send(RoomCommand(type: "heart"))
+    }
+
+    /// The chat is open (or closed). Opening it reads what's new.
+    func setChatVisible(_ open: Bool) {
+        guard chatVisible != open else { return }
+        chatVisible = open
+        guard open else { return }
+        unread = 0
+        peekTask?.cancel()
+        peek = nil
+        markRead(snapshot)
+    }
+
+    func dismissPeek() {
+        peekTask?.cancel()
+        peek = nil
     }
 
     /// The cards screen's titles, made on first use.

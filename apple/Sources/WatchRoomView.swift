@@ -9,6 +9,10 @@ struct WatchRoomView: View {
     @State private var signingIn: ProviderConfig?
     /// The cards, opened from the lobby.
     @State private var picking = false
+    /// Your streaming services, opened from the lobby or the cards, and the
+    /// one you just signed in to.
+    @State private var connecting = false
+    @State private var justConnected: String?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -22,11 +26,16 @@ struct WatchRoomView: View {
             }
         }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: showChat)
+        .overlay { RoomToasts(model: model) { showChat = true } }
+        .onChange(of: showChat && !model.solo, initial: true) { _, open in model.setChatVisible(open) }
         // Choosing a title takes the room out of the lobby, and the cards with it.
-        .onChange(of: model.snapshot?.phase) { _, phase in if phase != nil && phase != "lobby" { picking = false } }
+        .onChange(of: model.snapshot?.phase) { _, phase in if phase != nil && phase != "lobby" { picking = false; connecting = false } }
         .sheet(item: $signingIn) { provider in
             // The sheet is never shared: a share that runs meanwhile is hidden.
-            SignInSheet(provider: provider, partnerName: model.partner?.firstName, apiBase: model.apiBase)
+            SignInSheet(provider: provider, partnerName: model.partner?.firstName, apiBase: model.apiBase) {
+                model.setServiceConnected(provider.id, true)
+                justConnected = provider.id
+            }
                 .onAppear { model.setPrivateBrowsing(true) }
                 .onDisappear { model.setPrivateBrowsing(false) }
         }
@@ -46,10 +55,13 @@ struct WatchRoomView: View {
         case "closingShare": ClosingShareStage(model: model)
         case "playback": WatchStage(model: model, showChat: $showChat)
         default:
-            if picking {
-                TitlesView(model: model) { picking = false }
+            if connecting {
+                ConnectView(model: model, back: { connecting = false }, signIn: { signingIn = $0 }, justConnected: justConnected)
+            } else if picking {
+                TitlesView(model: model, back: { picking = false }, connect: { connecting = true })
             } else {
-                LobbyView(model: model, account: account, showChat: $showChat, signIn: { signingIn = $0 }, pick: { picking = true })
+                LobbyView(model: model, account: account, showChat: $showChat, signIn: { signingIn = $0 },
+                          pick: { picking = true }, connect: { connecting = true })
             }
         }
     }
@@ -72,12 +84,30 @@ struct RoomTools: View {
                 .disabled(!model.partnerOnline)
                 .help(model.microphone ? "Mute your mic" : "Turn on your mic")
                 .accessibilityLabel(model.microphone ? "Mute your mic" : "Turn on your mic")
+                Button { model.sendHeart() } label: {
+                    Label("Heart", systemImage: "heart")
+                }
+                .buttonStyle(RoomToolButton(lit: false))
+                .disabled(!model.partnerOnline)
+                .help("Send \(model.partner?.firstName ?? "your partner") a heart")
+                .accessibilityLabel("Send \(model.partner?.firstName ?? "your partner") a heart")
                 Button { showChat.toggle() } label: {
                     Label("Chat", systemImage: "bubble.left.and.bubble.right")
                 }
                 .buttonStyle(RoomToolButton(lit: showChat))
+                .overlay(alignment: .topTrailing) {
+                    if model.unread > 0 && !showChat {
+                        Text(model.unread > 9 ? "9+" : "\(model.unread)")
+                            .font(RoomTheme.text(11, weight: .semibold)).foregroundStyle(RoomTheme.night)
+                            .padding(.horizontal, 5).frame(minWidth: 18, minHeight: 18)
+                            .background(RoomTheme.ice, in: Capsule())
+                            .offset(x: 6, y: -6)
+                            .accessibilityHidden(true)
+                    }
+                }
                 .help(showChat ? "Close chat" : "Open chat")
                 .accessibilityLabel(showChat ? "Close chat" : "Open chat")
+                .accessibilityValue(model.unread > 0 && !showChat ? "\(model.unread) new" : "")
             }
             .labelStyle(ToolLabelStyle(labelled: labelled))
         }

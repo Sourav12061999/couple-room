@@ -1,15 +1,16 @@
 import { AuthRequiredError, type WatchApi } from './api.ts';
 import type { ProviderBrowser, StartedTitle } from './browser.ts';
 import { RoomClock } from './clock.ts';
+import type { DeviceMemory } from './device-memory.ts';
 import { Observable } from './observable.ts';
 import type { Timers } from './playback.ts';
 import {
   displayName, parseRoomEvent, playerDescription,
-  type Account, type Catalog, type IceServer, type MediaSignal, type Platform,
+  type Account, type Catalog, type ChatMessage, type IceServer, type MediaSignal, type PickedTitle, type Platform,
   type RoomCommand, type RoomEvent, type RoomSnapshot, type RoomUser, type ShareState,
 } from './protocol.ts';
 import { homeUrl, providerById, servicesFor } from './providers.ts';
-import { TitleBrowser } from './titles.ts';
+import { TitleBrowser, type TitleCard } from './titles.ts';
 
 // One partner's connection to the shared room. Mirrors
 // apple/Sources/RoomModel.swift, including its timings and messages.
@@ -70,8 +71,15 @@ export interface RoomSessionOptions {
   browser: ProviderBrowser;
   now: () => number;
   timers: Timers;
+  // What this device remembers: the services you've signed in to and the
+  // messages you've read.
+  memory?: DeviceMemory;
+  // Where you are, for the time your partner sees. Defaults to the device's.
+  timeZone?: () => string;
 }
 
+// A message or an arrival is shown for this long, then tucks away.
+const alertForMs = 5_000;
 const pingEveryMs = 2_500;
 const silenceLimitMs = 9_000;
 const tickMs = 250;
@@ -98,6 +106,14 @@ export class RoomSession extends Observable {
   readonly platform: Platform;
   snapshot: RoomSnapshot | null = null;
   catalog: Catalog | null = null;
+  // Hearts your partner has sent this visit; the screen floats one for each.
+  heartsReceived = 0;
+  // Your partner's messages you haven't read, the newest one while it is still
+  // being shown, and your partner arriving.
+  unread = 0;
+  peek: ChatMessage | null = null;
+  arrival: { at: number } | null = null;
+  readonly memory: DeviceMemory | null;
   connected = false;
   ownsShare = false;
   mediaNeedsReconnect = false;
@@ -110,6 +126,11 @@ export class RoomSession extends Observable {
   private readonly openSocket: OpenSocket;
   private readonly now: () => number;
   private readonly timers: Timers;
+  private readonly timeZone: () => string;
+  private chatVisible = false;
+  private peekTimer: unknown = null;
+  private arrivalTimer: unknown = null;
+  private helloKey: string | null = null;
 
   private clock = new RoomClock();
   private lastPong = 0;
@@ -162,6 +183,8 @@ export class RoomSession extends Observable {
     this.platform = options.platform;
     this.now = options.now;
     this.timers = options.timers;
+    this.memory = options.memory ?? null;
+    this.timeZone = options.timeZone ?? (() => Intl.DateTimeFormat().resolvedOptions().timeZone ?? '');
 
     // Pressing play on a title is the choice.
     this.browser.onStarted = (started) => {
@@ -212,6 +235,35 @@ export class RoomSession extends Observable {
     return this.partner !== null && this.snapshot?.players[this.partner.id]?.online === true;
   }
   get microphone(): boolean { return this.media.microphoneEnabled; }
+
+  // What each of you would watch, and the one you both picked.
+  get myPicks(): PickedTitle[] { return this.snapshot?.picks?.[this.me.id] ?? []; }
+  get partnerPicks(): PickedTitle[] { return this.partner ? this.snapshot?.picks?.[this.partner.id] ?? [] : []; }
+  get match(): PickedTitle | null { return this.snapshot?.match ?? null; }
+  picked(id: string): 'mine' | 'theirs' | 'both' | null {
+    const mine = this.myPicks.some((pick) => pick.id === id);
+    const theirs = this.partnerPicks.some((pick) => pick.id === id);
+    return mine && theirs ? 'both' : mine ? 'mine' : theirs ? 'theirs' : null;
+  }
+
+  // The film has played to its end: time to say what you thought of it.
+  get finished(): boolean { return this.snapshot?.phase === 'playback' && this.snapshot.finished === true; }
+  get myRating(): number { return this.snapshot?.ratings?.[this.me.id] ?? 0; }
+  // Null until you have rated: it stays hidden until then.
+  get partnerRating(): number | null { return this.partner ? this.snapshot?.ratings?.[this.partner.id] ?? null : null; }
+  get partnerRated(): boolean { return this.partner !== null && (this.snapshot?.rated ?? []).includes(this.partner.id); }
+
+  // Whether you can watch a service: it needs no account, or you've signed in.
+  connectedTo(id: string): boolean {
+    return providerById(id)?.account === false || this.memory?.isConnected(id) === true;
+  }
+
+  // Whether your partner can: what their device says it has signed in to.
+  partnerConnectedTo(id: string): boolean | null {
+    const device = this.partner ? this.snapshot?.devices?.[this.partner.id] : undefined;
+    if (!device) return null;
+    return (device.connected ?? device.providers).includes(id);
+  }
 
   // The film is held because your partner dropped out mid-film. Pressing
   // play keeps watching without them; they rejoin at the same moment.
@@ -359,10 +411,53 @@ export class RoomSession extends Observable {
 
   // Picks a title from the cards: opens its service and starts it for both
   // of you, from the lobby.
-  chooseTitle(provider: string, url: string, title: string): void {
+  chooseTitle(provider: string, url: string, title: string, titleId?: string): void {
     this.error = null;
-    this.send({ type: 'choose', provider, url, title, positionMs: 0 });
+    this.send({ type: 'choose', provider, url, title, positionMs: 0, ...(titleId && { titleId }) });
     this.changed();
+  }
+
+  // Would you watch this? Tap again to take it back. When you both say yes
+  // it's a match.
+  togglePick(card: TitleCard): void {
+    const mine = this.picked(card.id);
+    this.send({ type: 'pick', id: card.id, title: card.title, kind: card.kind, poster: card.poster, picked: mine !== 'mine' && mine !== 'both' });
+  }
+
+  rate(stars: number): void {
+    this.send({ type: 'rate', stars });
+  }
+
+  sendHeart(): void {
+    this.send({ type: 'heart' });
+  }
+
+  // The chat is open (or closed). Opening it reads what's new.
+  setChatVisible(open: boolean): void {
+    if (this.chatVisible === open) return;
+    this.chatVisible = open;
+    if (open) {
+      this.unread = 0;
+      this.clearTimer('peek');
+      this.peek = null;
+      this.markRead(this.snapshot);
+    }
+    this.changed();
+  }
+
+  dismissPeek(): void {
+    if (this.peek === null) return;
+    this.clearTimer('peek');
+    this.peek = null;
+    this.changed();
+  }
+
+  // Marks a service as signed in to (or not), and tells the room.
+  setServiceConnected(id: string, on: boolean): void {
+    if (this.memory?.setConnected(id, on)) {
+      this.sayHello();
+      this.changed();
+    }
   }
 
   // The cards screen's titles, made on first use.
@@ -527,6 +622,8 @@ export class RoomSession extends Observable {
         const previous = this.snapshot;
         if (previous && previous.mediaGeneration !== room.mediaGeneration) this.disconnectMedia();
         this.snapshot = room;
+        this.notice(previous, room);
+        this.learnServices(room);
         this.ownsShare = event.ownsShare === true;
         this.sayHello();
         if (room.phase === 'lobby') this.shareDeclined = null;
@@ -552,6 +649,9 @@ export class RoomSession extends Observable {
         this.clock.observe(event.serverTime, event.at, this.lastPong);
         break;
       }
+      case 'heart':
+        this.heartsReceived += 1;
+        break;
       case 'signal': {
         if (event.mediaGeneration !== this.snapshot?.mediaGeneration) return;
         this.signals.push(event.signal);
@@ -572,10 +672,94 @@ export class RoomSession extends Observable {
     this.changed();
   }
 
+  // Tells the room what this device can play and which services you're signed
+  // in to, again whenever that changes.
   private sayHello(): void {
-    if (!this.socket || this.helloSocket === this.socket) return;
+    if (!this.socket) return;
+    const services = servicesFor(this.platform);
+    const connected = services.filter(({ id }) => this.connectedTo(id)).map(({ id }) => id);
+    const tz = this.timeZone();
+    const key = JSON.stringify([[...connected].sort(), tz]);
+    if (this.helloSocket === this.socket && this.helloKey === key) return;
     this.helloSocket = this.socket;
-    this.send({ type: 'hello', platform: this.platform, providers: servicesFor(this.platform).map(({ id }) => id) });
+    this.helloKey = key;
+    this.send({ type: 'hello', platform: this.platform, providers: services.map(({ id }) => id), connected, ...(tz && { tz }) });
+  }
+
+  // A service that plays for you is one you're signed in to; one that asks
+  // you to sign in isn't.
+  private learnServices(room: RoomSnapshot): void {
+    const provider = providerById(room.item?.provider);
+    const mine = room.players[this.me.id];
+    if (!this.memory || !provider || provider.account === false || room.phase !== 'playback' || !mine) return;
+    if (mine.status === 'ready') this.memory.setConnected(provider.id, true);
+    else if (mine.status === 'blocked' && mine.reason === 'signin') this.memory.setConnected(provider.id, false);
+  }
+
+  private get roomKey(): string {
+    return this.pairId ?? 'solo';
+  }
+
+  private markRead(room: RoomSnapshot | null): void {
+    const last = room?.messages.at(-1);
+    if (last) this.memory?.markRead(this.roomKey, last.id);
+  }
+
+  // Your partner's new messages, and their arrival, as short alerts.
+  private notice(previous: RoomSnapshot | null, room: RoomSnapshot): void {
+    const partner = this.partner;
+    if (!partner) return;
+    const theirs = (message: ChatMessage) => message.userId !== this.me.id;
+    if (!previous) {
+      // The first look at the room: notes left while you were away are
+      // everything after the last one you read.
+      const read = this.memory?.lastRead(this.roomKey) ?? null;
+      if (read !== null && !this.chatVisible) {
+        const at = room.messages.findIndex((message) => message.id === read);
+        this.unread = room.messages.slice(at + 1).filter(theirs).length;
+      } else if (this.chatVisible) {
+        this.markRead(room);
+      }
+    } else {
+      const known = new Set(previous.messages.map(({ id }) => id));
+      const fresh = room.messages.filter((message) => !known.has(message.id) && theirs(message));
+      if (fresh.length > 0) {
+        if (this.chatVisible) {
+          this.markRead(room);
+        } else {
+          this.unread += fresh.length;
+          this.peek = fresh[fresh.length - 1];
+          this.startTimer('peek');
+        }
+      }
+      if (previous.players[partner.id]?.online === false && room.players[partner.id]?.online === true) {
+        this.arrival = { at: this.now() };
+        this.startTimer('arrival');
+      }
+    }
+  }
+
+  private startTimer(which: 'peek' | 'arrival'): void {
+    this.clearTimer(which);
+    const handle = this.timers.setTimeout(() => {
+      if (which === 'peek') {
+        this.peekTimer = null;
+        this.peek = null;
+      } else {
+        this.arrivalTimer = null;
+        this.arrival = null;
+      }
+      this.changed();
+    }, alertForMs);
+    if (which === 'peek') this.peekTimer = handle;
+    else this.arrivalTimer = handle;
+  }
+
+  private clearTimer(which: 'peek' | 'arrival'): void {
+    const handle = which === 'peek' ? this.peekTimer : this.arrivalTimer;
+    if (handle !== null) this.timers.clearTimeout(handle);
+    if (which === 'peek') this.peekTimer = null;
+    else this.arrivalTimer = null;
   }
 
   // The chooser's browser shows the service while choosing; everyone's shows

@@ -128,6 +128,15 @@ struct RoomSnapshot: Decodable {
     let awaiting: [String]?
     /// What each member's device can play.
     let devices: [String: DeviceInfo]?
+    /// What each of you would watch, and the title you both picked. Older
+    /// servers send none of these.
+    let picks: [String: [PickedTitle]]?
+    let match: PickedTitle?
+    /// The film has played to its end. Your partner's rating stays out of
+    /// `ratings` until you have rated; `rated` says who has.
+    let finished: Bool?
+    let ratings: [String: Int]?
+    let rated: [String]?
 }
 
 struct RoomEvent: Decodable {
@@ -163,4 +172,13 @@ struct RoomCommand: Encodable {
     var url: String? = nil
     var title: String? = nil
     var hidden: Bool? = nil
+    var connected: [String]? = nil
+    var tz: String? = nil
+    /// The catalog id of the title a choice came from, so it comes off the list.
+    var titleId: String? = nil
+    var id: String? = nil
+    var kind: String? = nil
+    var poster: String? = nil
+    var picked: Bool? = nil
+    var stars: Int? = nil
 }

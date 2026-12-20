@@ -7,13 +7,16 @@ struct SignInSheet: View {
     let provider: ProviderConfig
     let partnerName: String?
     let apiBase: String
+    /// Called when Done is pressed, so the room can mark the service connected.
+    let onDone: () -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var browser: ProviderBrowser
 
-    init(provider: ProviderConfig, partnerName: String?, apiBase: String) {
+    init(provider: ProviderConfig, partnerName: String?, apiBase: String, onDone: @escaping () -> Void = {}) {
         self.provider = provider
         self.partnerName = partnerName
         self.apiBase = apiBase
+        self.onDone = onDone
         _browser = State(initialValue: ProviderBrowser(apiBase: apiBase))
     }
 
@@ -34,7 +37,7 @@ struct SignInSheet: View {
                 }
                 Spacer(minLength: 12)
                 if browser.loading { ProgressView().controlSize(.small).tint(RoomTheme.mauve) }
-                Button("Done") { dismiss() }.buttonStyle(RoomButton(primary: true, compact: true))
+                Button("Done") { onDone(); dismiss() }.buttonStyle(RoomButton(primary: true, compact: true))
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)

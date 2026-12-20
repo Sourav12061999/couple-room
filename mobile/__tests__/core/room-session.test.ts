@@ -1,7 +1,9 @@
 import { WatchApi, type HttpFetch } from '../../src/core/api.ts';
 import { ProviderBrowser, type BrowserPort } from '../../src/core/browser.ts';
 import type { IceServer, MediaSignal, RoomCommand, RoomSnapshot, RoomUser, ShareState, Timeline, WatchItem } from '../../src/core/protocol.ts';
+import { DeviceMemory } from '../../src/core/device-memory.ts';
 import { RoomSession, type MediaPort, type PlaybackPort, type SocketLike } from '../../src/core/room-session.ts';
+import type { TitleCard } from '../../src/core/titles.ts';
 
 const me: RoomUser = { id: 'a', email: 'alex@example.com' };
 const partner: RoomUser = { id: 'b', email: 'blake@example.com' };
@@ -94,7 +96,7 @@ function snap(overrides: Partial<Omit<RoomSnapshot, 'share' | 'timeline'>> & { s
   };
 }
 
-function setup({ solo = false } = {}) {
+function setup({ solo = false, memory, timeZone }: { solo?: boolean; memory?: DeviceMemory; timeZone?: () => string } = {}) {
   const sockets: FakeSocket[] = [];
   const media = new FakeMedia();
   const playback = new FakePlayback();
@@ -122,7 +124,7 @@ function setup({ solo = false } = {}) {
     pairId: solo ? null : 'pair-1', me, partner: solo ? null : partner,
     deviceId: 'device-1234', instanceId: 'instance-1234', platform: 'android',
     openSocket: (url, token) => { const socket = new FakeSocket(url, token); sockets.push(socket); return socket; },
-    media, playback, browser, now: () => Date.now(),
+    media, playback, browser, now: () => Date.now(), memory, timeZone,
     timers: { setTimeout: (fn, ms) => setTimeout(fn, ms), clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>) },
   });
   return { session, sockets, media, playback, server, browser, port };
@@ -133,8 +135,8 @@ const watching = (overrides: Parameters<typeof snap>[0] = {}) => snap({ phase: '
 
 const settle = () => jest.advanceTimersByTimeAsync(0);
 
-async function joined(room = snap(), ownsShare = false) {
-  const context = setup();
+async function joined(room = snap(), ownsShare = false, options: Parameters<typeof setup>[0] = {}) {
+  const context = setup(options);
   context.session.open();
   context.sockets[0].deliver({ type: 'state', room, serverTime: Date.now(), ownsShare });
   await settle();
@@ -415,9 +417,11 @@ test('loads the catalog after joining', async () => {
 });
 
 test('hello tells the room what this device can play, once per connection', async () => {
-  const { sockets } = await joined();
+  const { sockets } = await joined(snap(), false, { timeZone: () => 'Europe/London' });
   sockets[0].deliver({ type: 'state', room: snap({ revision: 2 }), serverTime: Date.now() });
-  expect(sockets[0].of('hello')).toEqual([{ type: 'hello', platform: 'android', providers: ['youtube', 'crunchyroll', 'prime', 'sample'] }]);
+  expect(sockets[0].of('hello')).toEqual([{
+    type: 'hello', platform: 'android', providers: ['youtube', 'crunchyroll', 'prime', 'sample'], connected: ['youtube', 'sample'], tz: 'Europe/London',
+  }]);
   sockets[0].drop();
   await jest.advanceTimersByTimeAsync(500);
   sockets[1].deliver({ type: 'state', room: snap(), serverTime: Date.now() });
@@ -553,4 +557,189 @@ test('the share is hidden while the private sign-in sheet is open', async () => 
   expect(sockets[0].of('shareHidden').at(-1)).toEqual({ type: 'shareHidden', shareId: 3, hidden: true });
   session.setPrivateBrowsing(false);
   expect(media.hidden.at(-1)).toBe(false);
+});
+
+
+const card = (id: string, extra: Partial<TitleCard> = {}): TitleCard => ({
+  id, kind: 'movie', title: `Title ${id}`, year: 2020, overview: '', rating: null, genres: [], poster: 'https://img.example/p.jpg', backdrop: null, services: [], ...extra,
+});
+const pickOf = (id: string) => ({ id, title: `Title ${id}`, kind: 'movie' as const, poster: null });
+
+describe('picking, rating and hearts', () => {
+  beforeEach(() => jest.useFakeTimers());
+  afterEach(() => jest.useRealTimers());
+
+  it('picks a title for you both to like, and takes the pick back on the next tap', async () => {
+    const { session, sockets } = await joined();
+    session.togglePick(card('t1', { kind: 'series' }));
+    expect(sockets[0].of('pick').at(-1)).toEqual({ type: 'pick', id: 't1', title: 'Title t1', kind: 'series', poster: 'https://img.example/p.jpg', picked: true });
+    sockets[0].deliver({ type: 'state', room: snap({ revision: 2, picks: { a: [pickOf('t1')], b: [pickOf('t2')] } }), serverTime: Date.now() });
+    await settle();
+    expect(session.myPicks.map(({ id }) => id)).toEqual(['t1']);
+    expect(session.partnerPicks.map(({ id }) => id)).toEqual(['t2']);
+    expect(session.picked('t1')).toBe('mine');
+    expect(session.picked('t2')).toBe('theirs');
+    expect(session.picked('t3')).toBeNull();
+    session.togglePick(card('t1'));
+    expect(sockets[0].of('pick').at(-1)).toMatchObject({ id: 't1', picked: false });
+  });
+
+  it('shows the match, and a pick you both made', async () => {
+    const { session, sockets } = await joined(snap({ picks: { a: [pickOf('t1')], b: [pickOf('t1')] }, match: pickOf('t1') }));
+    expect(session.match?.id).toBe('t1');
+    expect(session.picked('t1')).toBe('both');
+    sockets[0].deliver({ type: 'state', room: snap({ revision: 2 }), serverTime: Date.now() });
+    expect(session.match).toBeNull();
+  });
+
+  it('works with a server that sends no picks', async () => {
+    const { session } = await joined();
+    expect(session.myPicks).toEqual([]);
+    expect(session.match).toBeNull();
+    expect(session.finished).toBe(false);
+  });
+
+  it('says which title was chosen so it comes off the list', async () => {
+    const { session, sockets } = await joined();
+    session.chooseTitle('sample', sampleUrl, 'Sync test', 'sample-sync-test');
+    expect(sockets[0].of('choose').at(-1)).toMatchObject({ provider: 'sample', title: 'Sync test', titleId: 'sample-sync-test' });
+    session.chooseTitle('sample', sampleUrl, 'Sync test');
+    expect(sockets[0].of('choose').at(-1)).not.toHaveProperty('titleId');
+  });
+
+  it('rates the film once it is over, and your partner’s rating appears after yours', async () => {
+    const { session, sockets } = await joined(watching({ finished: true, rated: ['b'], ratings: {} }));
+    expect(session.finished).toBe(true);
+    expect(session.myRating).toBe(0);
+    expect(session.partnerRated).toBe(true);
+    expect(session.partnerRating).toBeNull();
+    session.rate(4);
+    expect(sockets[0].of('rate').at(-1)).toEqual({ type: 'rate', stars: 4 });
+    sockets[0].deliver({ type: 'state', room: watching({ revision: 2, finished: true, rated: ['b', 'a'], ratings: { a: 4, b: 5 } }), serverTime: Date.now() });
+    expect(session.myRating).toBe(4);
+    expect(session.partnerRating).toBe(5);
+  });
+
+  it('is not finished outside the film', async () => {
+    const { session } = await joined(snap({ finished: true }));
+    expect(session.finished).toBe(false);
+  });
+
+  it('sends hearts, and counts the ones that arrive', async () => {
+    const { session, sockets } = await joined();
+    session.sendHeart();
+    expect(sockets[0].of('heart')).toHaveLength(1);
+    expect(session.heartsReceived).toBe(0);
+    sockets[0].deliver({ type: 'heart', at: 1 });
+    sockets[0].deliver({ type: 'heart', at: 2 });
+    expect(session.heartsReceived).toBe(2);
+  });
+});
+
+describe('message and arrival alerts', () => {
+  beforeEach(() => jest.useFakeTimers());
+  afterEach(() => jest.useRealTimers());
+
+  const note = (id: string, userId = 'b') => ({ id, userId, text: `note ${id}`, at: 1 });
+
+  it('shows your partner’s new message for a few seconds, and keeps count until you open the chat', async () => {
+    const { session, sockets } = await joined(snap({ messages: [note('m1')] }));
+    expect(session.unread).toBe(0);
+    sockets[0].deliver({ type: 'state', room: snap({ revision: 2, messages: [note('m1'), note('m2')] }), serverTime: Date.now() });
+    expect(session.unread).toBe(1);
+    expect(session.peek?.id).toBe('m2');
+    await jest.advanceTimersByTimeAsync(5_100);
+    expect(session.peek).toBeNull();
+    expect(session.unread).toBe(1);
+    session.setChatVisible(true);
+    expect(session.unread).toBe(0);
+    sockets[0].deliver({ type: 'state', room: snap({ revision: 3, messages: [note('m1'), note('m2'), note('m3')] }), serverTime: Date.now() });
+    expect(session.unread).toBe(0);
+    expect(session.peek).toBeNull();
+  });
+
+  it('does not alert for your own messages', async () => {
+    const { session, sockets } = await joined(snap());
+    sockets[0].deliver({ type: 'state', room: snap({ revision: 2, messages: [note('m1', 'a')] }), serverTime: Date.now() });
+    expect(session.unread).toBe(0);
+    expect(session.peek).toBeNull();
+  });
+
+  it('counts notes left while you were away, from the last one you read', async () => {
+    const memory = new DeviceMemory({ read: async () => JSON.stringify({ connected: [], read: { 'pair-1': 'm1' } }), write: async () => undefined, remove: async () => undefined });
+    await memory.load();
+    const { session } = await joined(snap({ messages: [note('m0'), note('m1'), note('m2'), note('m3', 'a'), note('m4')] }), false, { memory });
+    expect(session.unread).toBe(2);
+    expect(session.peek).toBeNull();
+    session.setChatVisible(true);
+    expect(session.unread).toBe(0);
+    expect(memory.lastRead('pair-1')).toBe('m4');
+  });
+
+  it('does not count old messages when this device has never read any', async () => {
+    const memory = new DeviceMemory({ read: async () => null, write: async () => undefined, remove: async () => undefined });
+    await memory.load();
+    const { session } = await joined(snap({ messages: [note('m1'), note('m2')] }), false, { memory });
+    expect(session.unread).toBe(0);
+  });
+
+  it('tells you when your partner arrives, for a few seconds', async () => {
+    const away = { a: { online: true, status: 'idle' as const }, b: { online: false, status: 'idle' as const } };
+    const { session, sockets } = await joined(snap({ players: away }));
+    expect(session.arrival).toBeNull();
+    sockets[0].deliver({ type: 'state', room: snap({ revision: 2 }), serverTime: Date.now() });
+    expect(session.arrival).not.toBeNull();
+    await jest.advanceTimersByTimeAsync(5_100);
+    expect(session.arrival).toBeNull();
+  });
+
+  it('does not announce a partner who was already here', async () => {
+    const { session } = await joined(snap());
+    expect(session.arrival).toBeNull();
+  });
+});
+
+describe('what you have signed in to', () => {
+  beforeEach(() => jest.useFakeTimers());
+  afterEach(() => jest.useRealTimers());
+
+  const primeItem = { ...testItem, id: 'prime:B0ABCDEFGH', provider: 'prime', url: 'https://www.primevideo.com/detail/B0ABCDEFGH' };
+
+  it('tells the room which services you have, and where you are', async () => {
+    const memory = new DeviceMemory({ read: async () => JSON.stringify({ connected: ['prime'], read: {} }), write: async () => undefined, remove: async () => undefined });
+    await memory.load();
+    const { sockets } = await joined(snap(), false, { memory, timeZone: () => 'Asia/Kolkata' });
+    const hello = sockets[0].of('hello')[0] as { providers: string[]; connected: string[]; tz: string };
+    expect(hello.tz).toBe('Asia/Kolkata');
+    expect(hello.providers).toEqual(expect.arrayContaining(['youtube', 'prime', 'sample']));
+    expect(hello.connected.sort()).toEqual(['prime', 'sample', 'youtube']);
+  });
+
+  it('says so again when you sign in to another service, and not otherwise', async () => {
+    const memory = new DeviceMemory({ read: async () => null, write: async () => undefined, remove: async () => undefined });
+    await memory.load();
+    const { session, sockets } = await joined(snap(), false, { memory });
+    expect((sockets[0].of('hello')[0] as { connected: string[] }).connected.sort()).toEqual(['sample', 'youtube']);
+    sockets[0].deliver({ type: 'state', room: snap({ revision: 2 }), serverTime: Date.now() });
+    expect(sockets[0].of('hello')).toHaveLength(1);
+    session.setServiceConnected('crunchyroll', true);
+    expect(sockets[0].of('hello')).toHaveLength(2);
+    expect((sockets[0].of('hello')[1] as { connected: string[] }).connected).toContain('crunchyroll');
+    session.setServiceConnected('crunchyroll', true);
+    expect(sockets[0].of('hello')).toHaveLength(2);
+  });
+
+  it('counts a service as connected once it plays for you, and not once it asks you to sign in', async () => {
+    const memory = new DeviceMemory({ read: async () => null, write: async () => undefined, remove: async () => undefined });
+    await memory.load();
+    const { sockets } = await joined(snap(), false, { memory });
+    const mine = (status: 'ready' | 'blocked', reason?: 'signin') => watching({
+      revision: 9, provider: 'prime', item: primeItem,
+      players: { a: { online: true, status, reason }, b: { online: true, status: 'idle' } },
+    });
+    sockets[0].deliver({ type: 'state', room: mine('ready'), serverTime: Date.now() });
+    expect(memory.isConnected('prime')).toBe(true);
+    sockets[0].deliver({ type: 'state', room: mine('blocked', 'signin'), serverTime: Date.now() });
+    expect(memory.isConnected('prime')).toBe(false);
+  });
 });

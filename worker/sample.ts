@@ -10,8 +10,8 @@ const style = `
     --blush: #f4a6a0; --marquee: #e9c98f; --moonlight: #f5ede3; --mauve: #bbaeb8; }
   * { box-sizing: border-box; }
   body { margin: 0; min-height: 100vh; background: radial-gradient(120% 80% at 50% -10%, var(--curtain), var(--night) 70%);
-    color: var(--moonlight); font: 17px/1.55 Jost, "Avenir Next", "Segoe UI", system-ui, sans-serif; }
-  h1, h2 { font-family: "Cormorant Garamond", "Iowan Old Style", Georgia, serif; font-style: italic; font-weight: 600; margin: 0; }
+    color: var(--moonlight); font: 500 17px/1.55 Manrope, "Avenir Next", "Segoe UI", system-ui, sans-serif; }
+  h1, h2 { font-family: "Bodoni Moda", Didot, "Bodoni 72", Georgia, serif; font-style: italic; font-weight: 500; margin: 0; }
   a { color: inherit; }
   a:focus-visible { outline: 2px solid var(--blush); outline-offset: 4px; border-radius: 18px; }
 `;

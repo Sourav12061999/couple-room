@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { enabledProviders } from '../worker/providers';
-import { applyCommand, createRoom, presence, positionAt, reconcilePresence, type RoomCommand, type RoomState } from '../worker/room-state';
+import { applyCommand, createRoom, presence, positionAt, publicRoom, reconcilePresence, type RoomCommand, type RoomState } from '../worker/room-state';
 
 const members: [{ id: string; email: string }, { id: string; email: string }] = [
   { id: 'one', email: 'one@example.com' },
@@ -418,3 +418,134 @@ describe('lobby and services', () => {
   });
 });
 
+
+describe('picking a film together', () => {
+  const pick = (room: RoomState, who: string, n: number, picked = true) =>
+    act(room, who, { type: 'pick', id: `title-${n}`, title: `Film ${n}`, kind: n % 2 ? 'movie' : 'series', poster: null, picked });
+  const ids = (room: RoomState, who: string) => room.picks[who].map(({ id }) => id);
+
+  test('each of you picks what you would watch, and the same pick from both is a match', () => {
+    let room = pick(pick(onlineRoom(), 'one', 1), 'one', 2);
+    expect(ids(room, 'one')).toEqual(['title-1', 'title-2']);
+    expect(room.match).toBeNull();
+    room = pick(room, 'two', 3);
+    expect(room.match).toBeNull();
+    room = pick(room, 'two', 2);
+    expect(room.match).toEqual({ id: 'title-2', title: 'Film 2', kind: 'series', poster: null });
+  });
+
+  test('picking the same film twice is one pick, and taking it back removes the match', () => {
+    let room = pick(pick(onlineRoom(), 'one', 1), 'one', 1);
+    expect(room.picks.one).toHaveLength(1);
+    room = pick(room, 'two', 1);
+    expect(room.match?.id).toBe('title-1');
+    room = pick(room, 'two', 1, false);
+    expect(room.picks.two).toEqual([]);
+    expect(room.match).toBeNull();
+  });
+
+  test('when a match is taken back, another film you both picked becomes the match', () => {
+    let room = onlineRoom();
+    for (const n of [1, 2]) room = pick(pick(room, 'one', n), 'two', n);
+    expect(room.match?.id).toBe('title-2');
+    room = pick(room, 'one', 2, false);
+    expect(room.match?.id).toBe('title-1');
+  });
+
+  test('a poster is kept only if it is an https address', () => {
+    const room = act(onlineRoom(), 'one', { type: 'pick', id: 'a', title: 'A', kind: 'movie', poster: 'https://img.example.com/a.jpg', picked: true });
+    expect(room.picks.one[0].poster).toBe('https://img.example.com/a.jpg');
+    const plain = act(onlineRoom(), 'one', { type: 'pick', id: 'a', title: 'A', kind: 'movie', poster: 'javascript:alert(1)', picked: true });
+    expect(plain.picks.one[0].poster).toBeNull();
+  });
+
+  test('picks are made from the room, for catalog titles, a few at a time', () => {
+    const room = onlineRoom();
+    const browsing = opened(room, 'one', 'youtube');
+    expect(attempt(browsing, 'two', { type: 'pick', id: 'a', title: 'A', kind: 'movie', poster: null, picked: true }).error).toBe('Go back to the room to pick films.');
+    expect(attempt(room, 'one', { type: 'pick', id: 'not a catalog id!', title: 'A', kind: 'movie', poster: null, picked: true }).error).toBe('That title isn’t available to pick.');
+    expect(attempt(room, 'one', { type: 'pick', id: 'a', title: '   ', kind: 'movie', poster: null, picked: true }).error).toBe('That title isn’t available to pick.');
+    let full = room;
+    for (let n = 0; n < 40; n += 1) full = pick(full, 'one', n);
+    expect(attempt(full, 'one', { type: 'pick', id: 'one-more', title: 'x', kind: 'movie', poster: null, picked: true }).error).toBe('You have picked a lot already. Take one back first.');
+  });
+
+  test('starting the film you matched on takes it off both of your lists', () => {
+    let room = onlineRoom();
+    for (const n of [1, 2]) room = pick(room, 'one', n);
+    room = pick(room, 'two', 2);
+    room = act(room, 'two', { type: 'choose', provider: 'sample', url: sampleUrl, title: 'Film 2', positionMs: 0, titleId: 'title-2' });
+    expect(room.item?.id).toBe(sampleId);
+    expect(room.match).toBeNull();
+    expect(ids(room, 'one')).toEqual(['title-1']);
+    expect(room.picks.two).toEqual([]);
+  });
+
+  test('a choice that is turned down leaves the picks alone', () => {
+    let room = pick(pick(onlineRoom(), 'one', 1), 'two', 1);
+    const refused = attempt(room, 'two', { type: 'choose', provider: 'youtube', url: sampleUrl, title: 'x', positionMs: 0, titleId: 'title-1' });
+    expect(refused.error).toBeDefined();
+    expect(refused.state.match?.id).toBe('title-1');
+  });
+
+  test('rooms saved before picks existed still open', () => {
+    const { picks: _picks, match: _match, ratings: _ratings, finished: _finished, ...old } = onlineRoom();
+    const room = presence(old as unknown as RoomState, 'one', false, now + 1_000);
+    expect(room).toMatchObject({ picks: {}, match: null, ratings: {}, finished: false });
+  });
+});
+
+describe('after the film', () => {
+  function finishedRoom() {
+    let room = selected();
+    room = act(room, 'one', { type: 'player', generation: room.generation, status: 'ready', positionMs: 0, durationMs: 60_000 });
+    room = act(room, 'two', { type: 'player', generation: room.generation, status: 'ready', positionMs: 0 });
+    const end = now + 900 + 60_000;
+    room = act(room, 'one', { type: 'player', generation: room.generation, status: 'ended', positionMs: 60_000 }, end);
+    return act(room, 'two', { type: 'player', generation: room.generation, status: 'ended', positionMs: 60_000 }, end);
+  }
+
+  test('the room knows the film is finished, and that stops when you watch on or pick another', () => {
+    const room = finishedRoom();
+    expect(room.finished).toBe(true);
+    expect(selected().finished).toBe(false);
+    const again = act(room, 'one', { type: 'play', revision: room.revision }, now + 70_000);
+    expect(again.finished).toBe(false);
+    const lobby = act(room, 'two', { type: 'return', revision: room.revision }, now + 70_000);
+    expect(lobby).toMatchObject({ finished: false, phase: 'lobby' });
+  });
+
+  test('a film can be rated once it has finished, with one to five stars', () => {
+    const early = selected();
+    expect(attempt(early, 'one', { type: 'rate', stars: 4 }).error).toBe('Rate it once the film has finished.');
+    const room = finishedRoom();
+    for (const stars of [0, 6, 2.5]) expect(attempt(room, 'one', { type: 'rate', stars }).error).toBe('Rate it from one to five stars.');
+    expect(act(room, 'one', { type: 'rate', stars: 4 }).ratings).toEqual({ one: 4 });
+    const changed = act(act(room, 'one', { type: 'rate', stars: 4 }), 'one', { type: 'rate', stars: 5 });
+    expect(changed.ratings).toEqual({ one: 5 });
+  });
+
+  test('your partner’s rating stays hidden until you have rated', () => {
+    let room = act(finishedRoom(), 'two', { type: 'rate', stars: 5 });
+    expect(publicRoom(room, 'one')).toMatchObject({ ratings: {}, rated: ['two'] });
+    expect(publicRoom(room, 'two')).toMatchObject({ ratings: { two: 5 }, rated: ['two'] });
+    room = act(room, 'one', { type: 'rate', stars: 3 });
+    expect(publicRoom(room, 'one')).toMatchObject({ ratings: { one: 3, two: 5 }, rated: ['two', 'one'] });
+    expect(publicRoom(room, 'two').ratings).toEqual({ one: 3, two: 5 });
+  });
+
+  test('a new film starts with no ratings', () => {
+    const room = act(finishedRoom(), 'one', { type: 'rate', stars: 4 });
+    const next = act(room, 'two', { type: 'select', revision: room.revision, url: `${api}/sample/watch/second`, title: 'Next', positionMs: 0 }, now + 80_000);
+    expect(next).toMatchObject({ ratings: {}, finished: false, item: { id: 'sample:second' } });
+  });
+});
+
+describe('what each device has signed in to', () => {
+  test('hello records the services you have signed in to and your time zone', () => {
+    let room = onlineRoom();
+    room = act(room, 'two', { type: 'hello', platform: 'android', providers: ['youtube', 'prime'], connected: ['youtube', 'prime', 'hotstar'], tz: 'Asia/Dubai' });
+    expect(room.devices.two).toEqual({ platform: 'android', providers: ['youtube', 'prime'], connected: ['youtube', 'prime'], tz: 'Asia/Dubai' });
+    expect(attempt(room, 'two', { type: 'hello', platform: 'android', providers: ['youtube', 'prime'], connected: ['prime', 'youtube'], tz: 'Asia/Dubai' }).state).toBe(room);
+  });
+});

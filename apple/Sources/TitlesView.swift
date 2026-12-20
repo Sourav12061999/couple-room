@@ -6,6 +6,8 @@ import SwiftUI
 struct TitlesView: View {
     let model: RoomModel
     let back: () -> Void
+    /// Opens your streaming services.
+    let connect: () -> Void
     @State private var search = ""
     @State private var open: TitleCard?
 
@@ -15,6 +17,8 @@ struct TitlesView: View {
     var body: some View {
         let titles = model.titles
         let services = model.lobbyServices.filter { Self.catalogServices.contains($0.id) }
+        let chosen = titles.service.flatMap { ProviderCatalog.bundled.provider($0) }
+        VStack(spacing: 0) {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 HStack(spacing: 12) {
@@ -44,7 +48,15 @@ struct TitlesView: View {
                 HStack(spacing: 8) {
                     Chip(title: "All services", selected: titles.service == nil) { titles.setService(nil) }
                     ForEach(services) { service in
-                        Chip(title: service.name, selected: titles.service == service.id) { titles.setService(service.id) }
+                        Chip(title: chipTitle(service), selected: titles.service == service.id) { titles.setService(service.id) }
+                    }
+                }
+                if let chosen, let missing = missing(chosen) {
+                    HStack(spacing: 12) {
+                        Text(missing).font(RoomTheme.text(14)).foregroundStyle(RoomTheme.mauve)
+                        if !model.connectedTo(chosen.id) {
+                            Button("Connect \(chosen.name)", action: connect).buttonStyle(RoomButton(compact: true))
+                        }
                     }
                 }
                 HStack(spacing: 8) {
@@ -58,7 +70,9 @@ struct TitlesView: View {
                 }
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 150, maximum: 210), spacing: 18, alignment: .top)], alignment: .leading, spacing: 22) {
                     ForEach(titles.titles) { card in
-                        PosterCard(card: card) { open = card }
+                        PosterCard(card: card, picked: model.partner == nil ? nil : model.picked(card.id),
+                                   partnerInitial: model.partner.map { String($0.name.prefix(1)).uppercased() },
+                                   toggle: { model.togglePick(card) }) { open = card }
                     }
                 }
                 if titles.loading { ProgressView().controlSize(.small).tint(RoomTheme.blush).accessibilityLabel("Loading titles") }
@@ -77,10 +91,75 @@ struct TitlesView: View {
             .padding(.vertical, 24)
             .frame(maxWidth: .infinity)
         }
+        if model.partner != nil { MatchBar(model: model) { openMatch(titles) } }
+        }
         .task { if !titles.loaded && !titles.loading { await titles.load() } }
         .sheet(item: $open) { card in
             TitleSheet(model: model, card: card, service: titles.service) { open = nil }
         }
+    }
+
+    /// The match, as a card: the one on screen if it's there, else from its name.
+    private func openMatch(_ titles: TitleBrowser) {
+        guard let match = model.match else { return }
+        open = titles.titles.first { $0.id == match.id }
+            ?? TitleCard(id: match.id, kind: match.kind, title: match.title, year: nil, overview: "", rating: nil,
+                         genres: [], poster: match.poster, backdrop: nil, services: [])
+    }
+
+    /// A service one of you hasn't signed in to can't be watched together yet.
+    private func missing(_ provider: ProviderConfig) -> String? {
+        guard provider.account else { return nil }
+        if !model.connectedTo(provider.id) { return "Connect your \(provider.name) account to watch it together." }
+        if let name = model.partner?.firstName, model.partnerConnectedTo(provider.id) == false {
+            return "\(name) hasn’t connected \(provider.name) yet. Ask \(name) in the call, or pick another service."
+        }
+        return nil
+    }
+
+    private func chipTitle(_ provider: ProviderConfig) -> String {
+        guard provider.account, model.partner != nil else { return provider.name }
+        let mine = model.connectedTo(provider.id)
+        let theirs = model.partnerConnectedTo(provider.id)
+        return provider.name + (mine && theirs != false ? " ✓" : "")
+    }
+}
+
+/// The bar under the cards: a match to watch, or how the picking is going.
+private struct MatchBar: View {
+    let model: RoomModel
+    let watch: () -> Void
+
+    var body: some View {
+        let name = model.partner?.firstName ?? "Your partner"
+        let theirs = model.partnerPicks.count
+        HStack(spacing: 14) {
+            if let match = model.match {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("It’s a match").font(RoomTheme.text(13, weight: .semibold)).foregroundStyle(RoomTheme.marquee)
+                    Text(match.title).font(RoomTheme.display(24)).lineLimit(1)
+                }
+                Spacer(minLength: 12)
+                Button("Watch now", action: watch)
+                    .buttonStyle(RoomButton(primary: true))
+                    .accessibilityLabel("Watch now: \(match.title)")
+            } else {
+                Circle().fill(RoomTheme.ice).frame(width: 28, height: 28)
+                    .overlay { Text(String(name.prefix(1)).uppercased()).font(RoomTheme.text(13, weight: .semibold)).foregroundStyle(RoomTheme.night) }
+                    .accessibilityHidden(true)
+                Text(theirs > 0
+                     ? "\(name) has picked \(theirs). Tap the heart on one of them for a match."
+                     : "Tap the heart on anything you’d watch. When you both pick the same one, it’s a match.")
+                    .font(RoomTheme.text(14)).foregroundStyle(RoomTheme.mauve)
+                Spacer(minLength: 0)
+            }
+        }
+        .padding(.horizontal, 36).padding(.vertical, 14)
+        .frame(maxWidth: .infinity)
+        .background(RoomTheme.velvet.opacity(0.96))
+        .overlay(alignment: .top) { Rectangle().fill(model.match == nil ? RoomTheme.line : RoomTheme.marquee.opacity(0.5)).frame(height: 1) }
+        .accessibilityElement(children: .contain)
+        .accessibilityAddTraits(.updatesFrequently)
     }
 }
 
@@ -118,8 +197,21 @@ private struct ChipStyle: ButtonStyle {
 /// without a picture gets its name on a lit panel instead.
 private struct PosterCard: View {
     let card: TitleCard
+    /// Who would watch it: you, your partner, or both (a match). Nil alone.
+    let picked: PickState?
+    let partnerInitial: String?
+    let toggle: () -> Void
     let open: () -> Void
     private let catalog = ProviderCatalog.bundled
+
+    private var outline: Color {
+        switch picked {
+        case .both: RoomTheme.marquee
+        case .mine: RoomTheme.blush
+        case .theirs: RoomTheme.ice
+        case nil: RoomTheme.line
+        }
+    }
 
     private func accent(_ provider: String) -> Color {
         catalog.provider(provider).map(Color.init(accentOf:)) ?? RoomTheme.mauve
@@ -127,7 +219,8 @@ private struct PosterCard: View {
 
     private var summary: String {
         let where_ = card.services.map { catalog.provider($0.provider)?.name ?? $0.provider }.joined(separator: ", ")
-        return [card.title, card.isSeries ? "Series" : "Movie", card.year.map(String.init), "on \(where_)"]
+        let who = picked == .both ? "you both picked it" : picked == .theirs ? "your partner picked it" : picked == .mine ? "you picked it" : nil
+        return [card.title, card.isSeries ? "Series" : "Movie", card.year.map(String.init), "on \(where_)", who]
             .compactMap { $0 }.joined(separator: ", ")
     }
 
@@ -147,11 +240,37 @@ private struct PosterCard: View {
                 }
                 .aspectRatio(2.0 / 3.0, contentMode: .fit)
                 .clipShape(RoundedRectangle(cornerRadius: 14))
-                .overlay { RoundedRectangle(cornerRadius: 14).strokeBorder(RoomTheme.line) }
+                .overlay { RoundedRectangle(cornerRadius: 14).strokeBorder(outline, lineWidth: picked == nil ? 1 : 2) }
             }
             .buttonStyle(.plain)
             .padding(.bottom, 6)
             .accessibilityLabel(summary)
+            .overlay(alignment: .topTrailing) {
+                if picked != nil || partnerInitial != nil {
+                    VStack(alignment: .trailing, spacing: 6) {
+                        if partnerInitial != nil {
+                            Button(action: toggle) {
+                                Image(systemName: picked?.isMine == true ? "heart.fill" : "heart")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(picked?.isMine == true ? RoomTheme.night : RoomTheme.moonlight)
+                                    .frame(width: 34, height: 34)
+                                    .background(Circle().fill(picked?.isMine == true ? RoomTheme.blush : RoomTheme.night.opacity(0.72)))
+                                    .contentShape(Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .help(picked?.isMine == true ? "Take back your pick" : "Pick this for the two of you")
+                            .accessibilityLabel(picked?.isMine == true ? "Take back your pick of \(card.title)" : "Pick \(card.title)")
+                            .accessibilityAddTraits(picked?.isMine == true ? .isSelected : [])
+                        }
+                        if picked?.isTheirs == true, let partnerInitial {
+                            Text(partnerInitial).font(RoomTheme.text(12, weight: .semibold)).foregroundStyle(RoomTheme.night)
+                                .frame(width: 22, height: 22).background(Circle().fill(RoomTheme.ice))
+                                .accessibilityHidden(true)
+                        }
+                    }
+                    .padding(8)
+                }
+            }
             Text(card.title).font(RoomTheme.text(14, weight: .medium)).foregroundStyle(RoomTheme.moonlight).lineLimit(2)
             Text([card.isSeries ? "Series" : "Movie", card.year.map(String.init)].compactMap { $0 }.joined(separator: " · "))
                 .font(RoomTheme.text(13)).foregroundStyle(RoomTheme.mauve).lineLimit(1)

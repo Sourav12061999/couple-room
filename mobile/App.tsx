@@ -5,6 +5,7 @@ import { API_URL } from './src/config.ts';
 import { AccountStore } from './src/core/account-store.ts';
 import { WatchApi } from './src/core/api.ts';
 import { ProviderBrowser } from './src/core/browser.ts';
+import { DeviceMemory } from './src/core/device-memory.ts';
 import { PlaybackController, systemTimers } from './src/core/playback.ts';
 import { RoomSession } from './src/core/room-session.ts';
 import { keychainStore } from './src/native/secure-store.ts';
@@ -31,6 +32,10 @@ function newId(): string {
 
 function createAccountStore(): AccountStore {
   const api = new WatchApi(API_URL);
+  // The services you've signed in to and the messages you've read, kept on
+  // this device between launches.
+  const memory = new DeviceMemory(keychainStore);
+  void memory.load();
   return new AccountStore({
     api,
     store: keychainStore,
@@ -44,7 +49,7 @@ function createAccountStore(): AccountStore {
       const playback = new PlaybackController(browser);
       const room = new RoomSession({
         api, token, pairId, me, partner, deviceId, instanceId: newId(), platform: 'android',
-        openSocket: openNativeSocket, media, playback, browser,
+        openSocket: openNativeSocket, media, playback, browser, memory,
         now: () => performance.now(), timers: systemTimers,
       });
       roomViews.set(room, { media, apiBase: api.base });

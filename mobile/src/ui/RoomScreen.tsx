@@ -6,10 +6,13 @@ import { providerById, type ProviderConfig } from '../core/providers.ts';
 import type { RoomSession } from '../core/room-session.ts';
 import { CoupleWebView } from '../native/CoupleWebView.tsx';
 import type { WebRtcMedia } from '../native/webrtc-media.ts';
+import { AfterScreen } from './AfterScreen.tsx';
 import { ChatPanel } from './ChatPanel.tsx';
 import { Rings } from './components.tsx';
+import { ConnectScreen } from './ConnectScreen.tsx';
 import { LobbyScreen } from './LobbyScreen.tsx';
 import { PlaybackControls } from './PlaybackControls.tsx';
+import { RoomAlerts } from './RoomAlerts.tsx';
 import { RoomBar, RoomNotices } from './RoomParts.tsx';
 import { PartnerChoosing, ServiceBar, ServiceHint } from './ServiceStage.tsx';
 import { SignInSheet } from './SignInSheet.tsx';
@@ -43,6 +46,10 @@ export function RoomScreen({ room, media, apiBase, store, account }: {
   const [fullScreen, setFullScreen] = useState(false);
   // The cards, opened from the lobby.
   const [picking, setPicking] = useState(false);
+  // Your streaming services, opened from the lobby or the cards.
+  const [connecting, setConnecting] = useState(false);
+  // The service just signed in to, for the confirmation on that screen.
+  const [justConnected, setJustConnected] = useState<string | null>(null);
   // What the chooser just asked for, while their share closes.
   const [leaving, setLeaving] = useState<'return' | 'pass' | null>(null);
   // The private sign-in browser outlives the lobby, so it stays open if the
@@ -65,7 +72,9 @@ export function RoomScreen({ room, media, apiBase, store, account }: {
   }, [store, room]);
 
   useEffect(() => { if (phase !== 'playback') setFullScreen(false); }, [phase]);
-  useEffect(() => { if (phase !== 'lobby') setPicking(false); }, [phase]);
+  useEffect(() => { if (phase !== 'lobby') { setPicking(false); setConnecting(false); } }, [phase]);
+  // Opening the chat reads what's new; the pop-up for a message stops once it's open.
+  useEffect(() => { room.setChatVisible(chatting); }, [room, chatting]);
   // The private sign-in sheet is never part of a share.
   useEffect(() => { room.setPrivateBrowsing(signingIn !== null); }, [room, signingIn]);
   useEffect(() => { if (phase !== 'closingShare') setLeaving(null); }, [phase, lead]);
@@ -82,6 +91,10 @@ export function RoomScreen({ room, media, apiBase, store, account }: {
         setFullScreen(false);
         return true;
       }
+      if (connecting) {
+        setConnecting(false);
+        return true;
+      }
       if (picking) {
         setPicking(false);
         return true;
@@ -93,7 +106,7 @@ export function RoomScreen({ room, media, apiBase, store, account }: {
       return false;
     });
     return () => subscription.remove();
-  }, [phase, lead, browser, fullScreen, picking, chatting, sideChat]);
+  }, [phase, lead, browser, fullScreen, picking, connecting, chatting, sideChat]);
 
   const names = partner ? `${firstName(room.me)} & ${firstName(partner)}` : 'Your room';
   const bar = (title: string, subtitle: string | null) => (
@@ -122,10 +135,21 @@ export function RoomScreen({ room, media, apiBase, store, account }: {
       notices = false;
       overlay = (
         <View style={StyleSheet.absoluteFill}>
-          {picking ? (
-            <TitlesScreen room={room} onBack={() => setPicking(false)} />
+          {connecting ? (
+            <ConnectScreen room={room} onBack={() => setConnecting(false)} onSignIn={setSigningIn} justConnected={justConnected} />
+          ) : picking ? (
+            <TitlesScreen room={room} onBack={() => setPicking(false)} onConnect={() => setConnecting(true)} />
           ) : (
-            <LobbyScreen room={room} store={store} account={account} chatOpen={chatting} onChat={toggleChat} onSignIn={setSigningIn} onPick={() => setPicking(true)} />
+            <LobbyScreen
+              room={room}
+              store={store}
+              account={account}
+              chatOpen={chatting}
+              onChat={toggleChat}
+              onSignIn={setSigningIn}
+              onPick={() => setPicking(true)}
+              onServices={() => setConnecting(true)}
+            />
           )}
         </View>
       );
@@ -148,8 +172,9 @@ export function RoomScreen({ room, media, apiBase, store, account }: {
       const service = providerById(item?.provider)?.name ?? room.serviceName;
       top = fullScreen ? null : bar(item?.title || service, `On ${service}`);
       banner = <WatchBanner room={room} />;
-      overlay = <FilmVeil room={room} />;
-      if (snapshot && item) {
+      // The film is over: rate it, and choose what's next.
+      overlay = room.finished ? <AfterScreen room={room} onNext={() => { room.backToServices(); setPicking(true); }} /> : <FilmVeil room={room} />;
+      if (snapshot && item && !room.finished) {
         bottom = (
           <PlaybackControls
             room={room}
@@ -189,7 +214,21 @@ export function RoomScreen({ room, media, apiBase, store, account }: {
           </View>
         ) : null}
       </View>
-      {signingIn ? <SignInSheet provider={signingIn} apiBase={apiBase} onDone={() => setSigningIn(null)} /> : null}
+      <RoomAlerts room={room} onReply={() => setChatOpen(true)} />
+      {signingIn ? (
+        <SignInSheet
+          provider={signingIn}
+          apiBase={apiBase}
+          onDone={(finished) => {
+            // Finishing the service's own sign-in page is how you say you have it.
+            if (finished) {
+              room.setServiceConnected(signingIn.id, true);
+              setJustConnected(signingIn.id);
+            }
+            setSigningIn(null);
+          }}
+        />
+      ) : null}
     </View>
   );
 }

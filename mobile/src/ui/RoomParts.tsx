@@ -12,6 +12,7 @@ import { colors, display, initial, readableTime, text } from './theme.ts';
 export function RoomTools({ room, chatOpen, onChat, tight = false }: { room: RoomSession; chatOpen: boolean; onChat: () => void; tight?: boolean }) {
   if (!room.partner) return null;
   const mic = room.microphone;
+  const unread = room.unread;
   return (
     <View style={styles.tools}>
       <Button
@@ -24,12 +25,21 @@ export function RoomTools({ room, chatOpen, onChat, tight = false }: { room: Roo
         disabled={!room.partnerOnline}
       />
       <Button
-        title="Chat"
-        label={chatOpen ? 'Close chat' : 'Open chat'}
+        title={unread > 0 && !chatOpen ? `Chat ${unread}` : 'Chat'}
+        label={chatOpen ? 'Close chat' : unread > 0 ? `Open chat, ${unread} new ${unread === 1 ? 'message' : 'messages'}` : 'Open chat'}
         kind={chatOpen ? 'primary' : 'secondary'}
         compact
         style={tight && styles.tight}
         onPress={onChat}
+      />
+      <Button
+        title="♥"
+        label={`Send ${firstName(room.partner)} a heart`}
+        kind="secondary"
+        compact
+        style={tight && styles.tight}
+        onPress={() => room.sendHeart()}
+        disabled={!room.partnerOnline}
       />
     </View>
   );

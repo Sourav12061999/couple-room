@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { ActivityIndicator, ScrollView, StyleSheet, Text, View } from 'react-native';
 import type { AccountStore } from '../core/account-store.ts';
 import { firstName, type Account } from '../core/protocol.ts';
+import { placeIn, timeIn } from '../core/time.ts';
 import { availability, lobbyServices, type ProviderConfig } from '../core/providers.ts';
 import type { RoomSession } from '../core/room-session.ts';
 import { AccountSheet } from './AccountSheet.tsx';
@@ -16,7 +17,7 @@ const openingForMs = 8_000;
 
 // Home is the room: the two of you, your seats, and the services to pick
 // from. Mirrors LobbyView in apple/Sources/LobbyView.swift.
-export function LobbyScreen({ room, store, account, chatOpen, onChat, onSignIn, onPick }: {
+export function LobbyScreen({ room, store, account, chatOpen, onChat, onSignIn, onPick, onServices }: {
   room: RoomSession;
   store?: AccountStore;
   account?: Account | null;
@@ -26,6 +27,8 @@ export function LobbyScreen({ room, store, account, chatOpen, onChat, onSignIn, 
   onSignIn: (provider: ProviderConfig) => void;
   // Opens the cards: search films and series and start one for both of you.
   onPick: () => void;
+  // Opens the screen where you sign in to your services.
+  onServices: () => void;
 }) {
   const [accountOpen, setAccountOpen] = useState(false);
   const [opening, setOpening] = useState<string | null>(null);
@@ -59,6 +62,12 @@ export function LobbyScreen({ room, store, account, chatOpen, onChat, onSignIn, 
     return result.ok ? null : result.reason;
   };
 
+  // Where your partner is, and what time it is for them.
+  const device = partner ? snapshot?.devices?.[partner.id] : undefined;
+  const theirTime = timeIn(device?.tz);
+  const theirPlace = placeIn(device?.tz);
+  const notes = !together && partner ? (snapshot?.messages ?? []).filter((message) => message.userId === partner.id).slice(-room.unread) : [];
+
   const presence = !room.connected
     ? room.status
     : partner ? (together ? `${firstName(partner)} is here` : `${firstName(partner)} isn’t here yet`) : 'Just you for now';
@@ -85,9 +94,22 @@ export function LobbyScreen({ room, store, account, chatOpen, onChat, onSignIn, 
           <Text style={[text(16, together ? colors.marquee : colors.mauve, 'medium'), styles.center]} accessibilityLiveRegion="polite">
             {presence}
           </Text>
+          {partner && theirTime ? (
+            <Text style={[text(14, colors.mauve), styles.center]} accessibilityLabel={`${firstName(partner)}’s time${theirPlace ? ` in ${theirPlace}` : ''} is ${theirTime}`}>
+              {firstName(partner)}’s time{theirPlace ? ` in ${theirPlace}` : ''}: {theirTime}
+            </Text>
+          ) : null}
           <Seats room={room} />
           <RoomTools room={room} chatOpen={chatOpen} onChat={onChat} />
         </View>
+
+        {partner && notes.length > 0 ? (
+          <View style={styles.notes} accessible accessibilityLabel={`${notes.length} ${notes.length === 1 ? 'note' : 'notes'} from ${firstName(partner)}`}>
+            <Text style={text(15, colors.moonlight, 'semibold')}>{notes.length} {notes.length === 1 ? 'note' : 'notes'} from {firstName(partner)}</Text>
+            {notes.map((note) => <Text key={note.id} style={text(14, colors.mauve)} numberOfLines={2}>{note.text}</Text>)}
+            <Button title="Reply" compact primary onPress={onChat} style={styles.noteReply} />
+          </View>
+        ) : null}
 
         <RoomNotices room={room} style={styles.flush} />
         {incoming ? invite : null}
@@ -103,6 +125,7 @@ export function LobbyScreen({ room, store, account, chatOpen, onChat, onSignIn, 
               onPress={onPick}
               hint="Search films and series, and start one for both of you"
             />
+            <LinkButton title="Your streaming services" onPress={onServices} color={colors.mauve} />
           </View>
           <View style={styles.grid} onLayout={(event) => setGridWidth(event.nativeEvent.layout.width)}>
             {real.map((provider) => (
@@ -258,7 +281,9 @@ const styles = StyleSheet.create({
   center: { textAlign: 'center' },
   flush: { paddingHorizontal: 0, paddingVertical: 0 },
   section: { gap: 16 },
-  pick: { alignItems: 'flex-start' },
+  pick: { alignItems: 'flex-start', gap: 4 },
+  notes: { gap: 6, padding: 16, borderRadius: 20, backgroundColor: colors.velvet, borderWidth: 1, borderColor: colors.line },
+  noteReply: { alignSelf: 'flex-start', marginTop: 4 },
   grid: { flexDirection: 'row', flexWrap: 'wrap', gap },
   flex: { flex: 1 },
   ticket: {

@@ -30,9 +30,12 @@ struct ProviderConfig: Decodable, Identifiable, Equatable, Sendable {
     let selectOnPlay: Bool
     /// The room server's own sample film.
     let sample: Bool
+    /// False when it plays without signing in (YouTube, the sample), so it is
+    /// always connected.
+    let account: Bool
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, accent, home, hosts, watch, signin, platforms, android, selectOnPlay, sample
+        case id, name, accent, home, hosts, watch, signin, platforms, android, selectOnPlay, sample, account
     }
 
     init(from decoder: Decoder) throws {
@@ -48,6 +51,7 @@ struct ProviderConfig: Decodable, Identifiable, Equatable, Sendable {
         android = try container.decodeIfPresent(Android.self, forKey: .android)
         selectOnPlay = try container.decodeIfPresent(Bool.self, forKey: .selectOnPlay) ?? false
         sample = try container.decodeIfPresent(Bool.self, forKey: .sample) ?? false
+        account = try container.decodeIfPresent(Bool.self, forKey: .account) ?? true
     }
 
     /// The accent as 0xRRGGBB, for a colour.
@@ -110,6 +114,17 @@ struct ProviderConfig: Decodable, Identifiable, Equatable, Sendable {
 struct DeviceInfo: Codable, Equatable, Sendable {
     let platform: String
     let providers: [String]
+    /// The services its owner has signed in to. Nil from an app that doesn't say.
+    let connected: [String]?
+    /// Where they are, as an IANA time zone.
+    let tz: String?
+
+    init(platform: String, providers: [String], connected: [String]? = nil, tz: String? = nil) {
+        self.platform = platform
+        self.providers = providers
+        self.connected = connected
+        self.tz = tz
+    }
 }
 
 /// Your partner as the lobby sees them, for `availability`.

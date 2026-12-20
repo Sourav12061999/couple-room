@@ -10,6 +10,8 @@ export interface ProviderConfig {
   // Sign-in steps beyond the usual login addresses, as path patterns.
   signin?: string[];
   selectOnPlay?: boolean;
+  // false: it plays without signing in, so it's always connected.
+  account?: boolean;
   platforms: ('mac' | 'android')[];
   // privateSignin false: Google refuses sign-in inside an Android web view,
   // so YouTube plays signed out there.
@@ -45,6 +47,7 @@ export const providerConfig: { providers: ProviderConfig[] } = {
       "watch": [
         "^/watch\\?(?:.*&)?v=([A-Za-z0-9_-]{11})"
       ],
+      "account": false,
       "platforms": [
         "mac",
         "android"
@@ -120,6 +123,7 @@ export const providerConfig: { providers: ProviderConfig[] } = {
       "watch": [
         "^/sample/watch/([a-z0-9-]+)$"
       ],
+      "account": false,
       "platforms": [
         "mac",
         "android"

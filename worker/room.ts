@@ -18,6 +18,7 @@ interface Connection {
   rateStart: number;
   messages: number;
   lastRelay: number;
+  lastHeart?: number;
 }
 interface RoomRecord { room: RoomState | null; pairId: string | null; closed: boolean; revoked: Record<string, number> }
 const leaseMs = 12_000;
@@ -30,11 +31,19 @@ const shortText = (value: unknown, max: number): value is string => typeof value
 
 function parseCommand(value: Record<string, unknown>): RoomCommand | null {
   const { type, revision, shareId, generation, status, reason, positionMs, durationMs, text } = value;
+  if (type === 'pick' && shortText(value.id, 40) && shortText(value.title, 300) && typeof value.picked === 'boolean'
+    && (value.kind === 'movie' || value.kind === 'series') && (value.poster == null || shortText(value.poster, 500))) {
+    return { type, id: value.id, title: value.title, kind: value.kind, poster: value.poster ?? null, picked: value.picked };
+  }
+  if (type === 'rate' && typeof value.stars === 'number' && Number.isFinite(value.stars)) return { type, stars: value.stars };
   if ((type === 'shareStart' || type === 'pass' || type === 'return' || type === 'play' || type === 'pause') && integer(revision)) return { type, revision };
   const platforms: readonly unknown[] = ['mac', 'android', 'ios'] satisfies DeviceInfo['platform'][];
   const { platform, providers } = value;
-  if (type === 'hello' && platforms.includes(platform) && Array.isArray(providers) && providers.length <= 12 && providers.every((id) => shortText(id, 20))) {
-    return { type, platform: platform as DeviceInfo['platform'], providers: providers as string[] };
+  const { connected, tz } = value;
+  const idList = (list: unknown): list is string[] => Array.isArray(list) && list.length <= 12 && list.every((id) => shortText(id, 20));
+  if (type === 'hello' && platforms.includes(platform) && idList(providers) && (connected === undefined || idList(connected))
+    && (tz === undefined || (shortText(tz, 64) && /^[A-Za-z0-9_+\-/]+$/.test(tz)))) {
+    return { type, platform: platform as DeviceInfo['platform'], providers, connected, tz };
   }
   const { activity, provider } = value;
   if (type === 'open' && integer(revision) && activity === 'watch' && shortText(provider, 20)) return { type, revision, activity, provider };
@@ -42,8 +51,9 @@ function parseCommand(value: Record<string, unknown>): RoomCommand | null {
   if (type === 'select' && integer(revision) && shortText(url, 2_000) && shortText(title, 300) && integer(positionMs)) {
     return { type, revision, url, title, positionMs };
   }
-  if (type === 'choose' && shortText(provider, 20) && shortText(url, 2_000) && shortText(title, 300) && integer(positionMs)) {
-    return { type, provider, url, title, positionMs };
+  if (type === 'choose' && shortText(provider, 20) && shortText(url, 2_000) && shortText(title, 300) && integer(positionMs)
+    && (value.titleId === undefined || shortText(value.titleId, 40))) {
+    return { type, provider, url, title, positionMs, titleId: value.titleId };
   }
   if (type === 'seek' && integer(revision) && integer(positionMs)) return { type, revision, positionMs };
   if ((type === 'shareLive' || type === 'shareStop' || type === 'shareStopped') && integer(shareId)) return { type, shareId };
@@ -131,12 +141,11 @@ export class WatchRoom {
     if (!this.record.room) return;
     const room = this.record.room;
     const serverTime = Date.now();
-    const update = { type: 'state', room: publicRoom(room), serverTime };
     for (const socket of this.context.getWebSockets()) {
       const connection = this.live(socket, serverTime);
       if (connection) {
         const ownsShare = connection.userId === room.leaderId && connection.instanceId === room.share.ownerInstance;
-        event(socket, { ...update, ownsShare });
+        event(socket, { type: 'state', room: publicRoom(room, connection.userId), serverTime, ownsShare });
       }
     }
   }
@@ -301,6 +310,16 @@ export class WatchRoom {
       const peer = partner ? this.active(partner.id) : undefined;
       if (signal && peer && object.mediaGeneration === room.mediaGeneration) {
         event(peer, { type: 'signal', signal, mediaGeneration: room.mediaGeneration });
+      }
+      return;
+    }
+    if (object.type === 'heart') {
+      // A heart is for the moment: it is passed on, never kept.
+      const partner = room.members.find(({ id }) => id !== details.userId);
+      const peer = partner ? this.active(partner.id) : undefined;
+      if (peer && now - (details.lastHeart ?? 0) >= 400) {
+        socket.serializeAttachment({ ...details, lastHeart: now });
+        event(peer, { type: 'heart', at: now });
       }
       return;
     }

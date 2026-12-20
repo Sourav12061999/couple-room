@@ -12,6 +12,9 @@ export const colors = {
   moonlight: '#F5EDE3',
   mauve: '#BBAEB8',
   ember: '#FF9C93',
+  // Your partner's colour: their picks, their marks and their messages' name.
+  ice: '#9FCBF6',
+  ok: '#9EE6B5',
   line: 'rgba(244, 166, 160, 0.16)',
   surface: 'rgba(42, 28, 49, 0.42)',
   field: 'rgba(18, 11, 22, 0.55)',
@@ -19,11 +22,13 @@ export const colors = {
   bubbleTheirs: 'rgba(233, 201, 143, 0.12)',
 };
 
+// Bodoni Moda italic for titles and names; Manrope for everything else. The
+// design reads in Manrope Medium, with SemiBold and Bold for labels.
 export const fonts = {
-  display: 'CormorantGaramond-SemiBoldItalic',
-  text: 'Jost-Regular',
-  medium: 'Jost-Medium',
-  semibold: 'Jost-SemiBold',
+  display: 'BodoniModa-MediumItalic',
+  text: 'Manrope-Medium',
+  medium: 'Manrope-SemiBold',
+  semibold: 'Manrope-Bold',
 };
 
 // The house lights are down; the screen's glow falls from the top.

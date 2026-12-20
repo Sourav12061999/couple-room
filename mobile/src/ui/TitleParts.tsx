@@ -6,7 +6,7 @@ import { availability, providerById } from '../core/providers.ts';
 import type { RoomSession } from '../core/room-session.ts';
 import { playableOn, type TitleCard, type TitleDetail, type TitleEpisode, type TitleService } from '../core/titles.ts';
 import { Button, Notice, Tap } from './components.tsx';
-import { alpha, colors, display, text } from './theme.ts';
+import { alpha, colors, display, fonts, text } from './theme.ts';
 
 // The pieces of the cards screen: filter chips, a poster card, and the sheet
 // a card opens, with its seasons and episodes. Mirrors TitleViews.swift.
@@ -15,7 +15,14 @@ const serviceName = (id: string) => providerById(id)?.name ?? id;
 const accentOf = (id: string) => providerById(id)?.accent ?? colors.mauve;
 
 // A pill that filters the cards. Blush means it's on.
-export function Chip({ title, selected, onPress, label }: { title: string; selected: boolean; onPress: () => void; label?: string }) {
+export function Chip({ title, selected, onPress, label, marks }: {
+  title: string;
+  selected: boolean;
+  onPress: () => void;
+  label?: string;
+  // Who has this service: you, then your partner (null when they haven't said).
+  marks?: { you: boolean; them: boolean | null };
+}) {
   return (
     <Tap
       accessibilityRole="button"
@@ -25,7 +32,15 @@ export function Chip({ title, selected, onPress, label }: { title: string; selec
       hitSlop={4}
       style={({ pressed }) => [styles.chip, selected && styles.chipOn, pressed && styles.pressed]}
     >
-      <Text style={text(14, selected ? colors.night : colors.moonlight, 'semibold')}>{title}</Text>
+      <View style={styles.chipRow}>
+        <Text style={text(14, selected ? colors.night : colors.moonlight, 'semibold')}>{title}</Text>
+        {marks ? (
+          <View style={styles.marks} aria-hidden>
+            <View style={[styles.mark, { backgroundColor: marks.you ? colors.blush : 'rgba(187, 174, 184, 0.3)' }]} />
+            {marks.them === null ? null : <View style={[styles.mark, { backgroundColor: marks.them ? colors.ice : 'rgba(187, 174, 184, 0.3)' }]} />}
+          </View>
+        ) : null}
+      </View>
     </Tap>
   );
 }
@@ -37,18 +52,30 @@ function describe(card: TitleCard): string {
 
 // A poster with the services that have it as small lit dots. A title without
 // a picture gets its name on a lit panel instead.
-export function PosterCard({ card, width, onPress }: { card: TitleCard; width: number | undefined; onPress: () => void }) {
+export function PosterCard({ card, width, onPress, picked, onPick, marks }: {
+  card: TitleCard;
+  width: number | undefined;
+  onPress: () => void;
+  // Who would watch it: you, your partner, or both (a match).
+  picked?: 'mine' | 'theirs' | 'both' | null;
+  // Would you watch this? A heart on the poster; tap again to take it back.
+  onPick?: () => void;
+  // The two people's initials, for the marks on a picked poster.
+  marks?: { you: string; them: string | null };
+}) {
   const [failed, setFailed] = useState(false);
   const accent = accentOf(card.services[0]?.provider ?? '');
+  const mine = picked === 'mine' || picked === 'both';
+  const outline = picked === 'both' ? colors.marquee : picked === 'mine' ? colors.blush : picked === 'theirs' ? colors.ice : null;
   return (
     <View style={[styles.card, width !== undefined ? { width } : styles.cardFallback]}>
       <Tap
         accessibilityRole="button"
-        accessibilityLabel={describe(card)}
+        accessibilityLabel={describe(card) + (picked === 'both' ? ', you both picked it' : picked === 'theirs' ? ', your partner picked it' : picked === 'mine' ? ', you picked it' : '')}
         onPress={onPress}
         ring={colors.blush}
         ringOffset={-3}
-        style={({ pressed }) => [styles.poster, pressed && styles.pressed]}
+        style={({ pressed }) => [styles.poster, outline !== null && { borderColor: outline, borderWidth: 2 }, pressed && styles.pressed]}
       >
         {card.poster && !failed ? (
           <Image source={{ uri: card.poster }} style={styles.posterImage} resizeMode="cover" onError={() => setFailed(true)} accessibilityIgnoresInvertColors />
@@ -60,7 +87,25 @@ export function PosterCard({ card, width, onPress }: { card: TitleCard; width: n
         <View style={styles.dots} aria-hidden>
           {card.services.map(({ provider }) => <View key={provider} style={[styles.dot, { backgroundColor: accentOf(provider) }]} />)}
         </View>
+        {marks && picked ? (
+          <View style={styles.likes} aria-hidden>
+            {picked === 'theirs' || picked === 'both' ? <Text style={[styles.like, { backgroundColor: colors.ice }]}>{marks.them ?? '?'}</Text> : null}
+            {mine ? <Text style={[styles.like, { backgroundColor: colors.blush }]}>{marks.you}</Text> : null}
+          </View>
+        ) : null}
       </Tap>
+      {onPick ? (
+        <Tap
+          accessibilityRole="button"
+          accessibilityLabel={mine ? `Take back your pick of ${card.title}` : `Pick ${card.title}`}
+          accessibilityState={{ selected: mine }}
+          onPress={onPick}
+          hitSlop={6}
+          style={({ pressed }) => [styles.heart, mine && styles.heartOn, pressed && styles.pressed]}
+        >
+          <Text style={[styles.heartMark, { color: mine ? colors.night : colors.moonlight }]} aria-hidden>{mine ? '♥' : '♡'}</Text>
+        </Tap>
+      ) : null}
       <Text style={text(14, colors.moonlight, 'medium')} numberOfLines={2}>{card.title}</Text>
       <Text style={text(13, colors.mauve)} numberOfLines={1}>
         {[card.kind === 'series' ? 'Series' : 'Movie', card.year].filter(Boolean).join(' · ')}
@@ -118,7 +163,7 @@ export function TitleSheet({ room, card, service: preferred, onClose }: {
   const start = (entry: TitleService | null, label: string) => {
     if (!entry?.url) return;
     setOpening(label);
-    room.chooseTitle(entry.provider, entry.url, label);
+    room.chooseTitle(entry.provider, entry.url, label, card.id);
   };
   const facts = [shown.kind === 'series' ? 'Series' : 'Movie', shown.year, detail?.runtimeMin ? `${detail.runtimeMin} min` : null, shown.rating ? `${shown.rating}% liked` : null]
     .filter((part) => part !== null && part !== '').join(' · ');
@@ -227,6 +272,24 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   chipOn: { backgroundColor: colors.blush, borderColor: colors.blush },
+  chipRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  marks: { flexDirection: 'row', gap: 3 },
+  mark: { width: 7, height: 7, borderRadius: 4 },
+  likes: { position: 'absolute', right: 8, bottom: 8, flexDirection: 'row', gap: 3 },
+  like: { width: 20, height: 20, borderRadius: 10, overflow: 'hidden', textAlign: 'center', lineHeight: 20, fontSize: 10, fontFamily: fonts.semibold, color: colors.night },
+  heart: {
+    position: 'absolute',
+    top: 6,
+    right: 6,
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: 'rgba(18, 11, 22, 0.62)',
+  },
+  heartOn: { backgroundColor: colors.blush },
+  heartMark: { fontSize: 20, lineHeight: 24 },
   pressed: { opacity: 0.8, transform: [{ scale: 0.98 }] },
   card: { gap: 4 },
   cardFallback: { flexBasis: '30%', flexGrow: 1 },

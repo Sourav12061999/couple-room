@@ -39,6 +39,8 @@ struct WatchStage: View {
                     .padding(.horizontal, 16)
             }
             .clipShape(RoundedRectangle(cornerRadius: fullScreen ? 0 : 14, style: .continuous))
+            // The film is over: say what you thought of it.
+            .overlay { if model.finished { AfterView(model: model).transition(.opacity) } }
             .overlay {
                 if !fullScreen {
                     RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(accent.opacity(0.22))

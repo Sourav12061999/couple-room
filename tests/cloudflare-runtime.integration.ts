@@ -104,6 +104,14 @@ test('a verified pair uses the Worker and two room sockets', { timeout: 30_000 }
     // The iPad stands in for a phone: Netflix can't be chosen while it's here.
     sendTo(devices[1], { type: 'hello', platform: 'android', providers: ['youtube', 'crunchyroll', 'prime', 'sample'] });
     await until(() => latest(devices[0])?.devices[ipad.user.id]?.platform === 'android');
+    // Picking a film: picking the same one is a match for both, and a heart reaches the partner only.
+    sendTo(devices[0], { type: 'pick', id: 'tt-sample', title: 'Sample film', kind: 'movie', picked: true });
+    sendTo(devices[1], { type: 'pick', id: 'tt-sample', title: 'Sample film', kind: 'movie', poster: null, picked: true });
+    await until(() => devices.every((device) => latest(device)?.match?.id === 'tt-sample'));
+    assert.equal(latest(devices[0]).picks[ipad.user.id][0].title, 'Sample film');
+    sendTo(devices[0], { type: 'heart' });
+    await until(() => devices[1].inbox.some((entry) => entry.type === 'heart'));
+    assert.ok(!devices[0].inbox.some((entry) => entry.type === 'heart'), 'a heart is never echoed to its sender');
     sendTo(devices[0], { type: 'open', revision: latest(devices[0]).revision, activity: 'watch', provider: 'netflix' });
     await until(() => devices[0].inbox.some((entry) => entry.type === 'error' && /plays on Mac for now/.test(entry.error)));
     sendTo(devices[0], { type: 'open', revision: latest(devices[0]).revision, activity: 'watch', provider: 'sample' });

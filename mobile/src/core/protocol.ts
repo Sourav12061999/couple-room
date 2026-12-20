@@ -24,7 +24,12 @@ export interface WatchItem { id: string; provider: string; title: string; url: s
 export interface Catalog { providers: { id: string; name: string }[] }
 
 export type Platform = 'mac' | 'android' | 'ios';
-export interface DeviceInfo { platform: Platform; providers: string[] }
+// `connected` is the services this person has signed in to (the ones that
+// need no account are always there); `tz` is where they are.
+export interface DeviceInfo { platform: Platform; providers: string[]; connected?: string[]; tz?: string }
+
+// A title one of you would watch. Picking the same one is a match.
+export interface PickedTitle { id: string; title: string; kind: 'movie' | 'series'; poster: string | null }
 
 export interface ShareState {
   id: number;
@@ -72,6 +77,14 @@ export interface RoomSnapshot {
   // Members a held film waits for (someone who dropped out mid-film).
   awaiting?: string[];
   devices: Record<string, DeviceInfo>;
+  // Older servers don't send these.
+  picks?: Record<string, PickedTitle[]>;
+  match?: PickedTitle | null;
+  // The film has played to its end. Your partner's rating stays out of
+  // `ratings` until you have rated; `rated` says who has.
+  finished?: boolean;
+  ratings?: Record<string, number>;
+  rated?: string[];
 }
 
 export interface MediaSignal {
@@ -88,19 +101,23 @@ export type RoomEvent =
   | { type: 'state'; room: RoomSnapshot; serverTime: number; ownsShare?: boolean }
   | { type: 'pong'; at: number; serverTime: number }
   | { type: 'signal'; signal: MediaSignal; mediaGeneration: number }
+  | { type: 'heart'; at: number }
   | { type: 'error'; error: string };
 
 export type RoomCommand =
-  | { type: 'hello'; platform: Platform; providers: string[] }
+  | { type: 'hello'; platform: Platform; providers: string[]; connected?: string[]; tz?: string }
   | { type: 'open'; revision: number; activity: 'watch'; provider: string }
   | { type: 'pass' | 'return' | 'shareStart' | 'play' | 'pause'; revision: number }
   | { type: 'select'; revision: number; url: string; title: string; positionMs: number }
-  | { type: 'choose'; provider: string; url: string; title: string; positionMs: number }
+  | { type: 'choose'; provider: string; url: string; title: string; positionMs: number; titleId?: string }
   | { type: 'seek'; revision: number; positionMs: number }
   | { type: 'shareLive' | 'shareStop' | 'shareStopped'; shareId: number }
   | { type: 'shareHidden'; shareId: number; hidden: boolean }
   | { type: 'player'; generation: number; status: PlayerReport; positionMs: number; durationMs?: number; reason?: PlayerReason }
   | { type: 'chat'; text: string }
+  | { type: 'pick'; id: string; title: string; kind: 'movie' | 'series'; poster: string | null; picked: boolean }
+  | { type: 'rate'; stars: number }
+  | { type: 'heart' }
   | { type: 'ping'; at: number }
   | { type: 'signal'; signal: MediaSignal; mediaGeneration: number };
 
@@ -161,6 +178,8 @@ export function parseRoomEvent(text: string): RoomEvent | null {
     case 'signal':
       if (!isRecord(value.signal) || !finite(value.mediaGeneration)) return null;
       return { type: 'signal', signal: value.signal as unknown as MediaSignal, mediaGeneration: value.mediaGeneration };
+    case 'heart':
+      return { type: 'heart', at: finite(value.at) ? value.at : 0 };
     case 'error':
       return { type: 'error', error: typeof value.error === 'string' ? value.error : 'Something went wrong.' };
     default:

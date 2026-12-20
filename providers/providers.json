@@ -16,6 +16,7 @@
       "home": "https://www.youtube.com/",
       "hosts": ["youtube.com"],
       "watch": ["^/watch\\?(?:.*&)?v=([A-Za-z0-9_-]{11})"],
+      "account": false,
       "platforms": ["mac", "android"],
       "android": { "userAgent": "mobile", "home": "https://m.youtube.com/", "privateSignin": false }
     },
@@ -52,6 +53,7 @@
       "home": "/sample/",
       "hosts": [],
       "watch": ["^/sample/watch/([a-z0-9-]+)$"],
+      "account": false,
       "platforms": ["mac", "android"],
       "sample": true
     }

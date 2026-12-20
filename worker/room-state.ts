@@ -20,7 +20,17 @@ export interface WatchItem { id: string; provider: string; title: string; url: s
 
 // What a member's device can do, so the room never opens a service one of
 // you can't watch.
-export interface DeviceInfo { platform: 'mac' | 'android' | 'ios'; providers: string[] }
+// `connected` is the services its owner has signed in to (the ones that need
+// no sign-in are always there); `tz` is where they are, for the time they see
+// on their partner.
+export interface DeviceInfo { platform: 'mac' | 'android' | 'ios'; providers: string[]; connected?: string[]; tz?: string }
+
+// A title from the catalog that one of you would watch, by its catalog id so
+// a series can be picked too. Picking the same title is a match; nothing
+// starts until someone chooses an episode or film to watch.
+export interface PickedTitle { id: string; title: string; kind: 'movie' | 'series'; poster: string | null }
+const maxPicks = 40;
+const catalogId = /^[A-Za-z0-9_.:-]{1,40}$/;
 
 // What happens once a share has stopped on both devices.
 type After = { kind: 'item'; item: WatchItem; positionMs: number } | { kind: 'lobby' } | { kind: 'lead'; userId: string };
@@ -63,21 +73,30 @@ export interface RoomState {
   awaiting: string[];
   devices: Record<string, DeviceInfo>;
   after: After | null;
+  // What each of you would watch, and the title you both picked most recently.
+  picks: Record<string, PickedTitle[]>;
+  match: PickedTitle | null;
+  // The film has played to its end on this room; ratings are for it.
+  finished: boolean;
+  ratings: Record<string, number>;
 }
 
 export type RoomCommand =
-  | { type: 'hello'; platform: DeviceInfo['platform']; providers: string[] }
+  | { type: 'hello'; platform: DeviceInfo['platform']; providers: string[]; connected?: string[]; tz?: string }
   | { type: 'open'; revision: number; activity: 'watch'; provider: string }
   | { type: 'pass' | 'return' | 'shareStart' | 'play' | 'pause'; revision: number }
   | { type: 'select'; revision: number; url: string; title: string; positionMs: number }
   // A title picked from the catalog: opens its service and starts it for both
   // of you in one step, from the lobby or from browsing a service.
-  | { type: 'choose'; provider: string; url: string; title: string; positionMs: number }
+  | { type: 'choose'; provider: string; url: string; title: string; positionMs: number; titleId?: string }
   | { type: 'seek'; revision: number; positionMs: number }
   | { type: 'shareLive' | 'shareStop' | 'shareStopped'; shareId: number }
   | { type: 'shareHidden'; shareId: number; hidden: boolean }
   | { type: 'player'; generation: number; status: PlayerReport; positionMs: number; durationMs?: number; reason?: PlayerReason }
-  | { type: 'chat'; text: string };
+  | { type: 'chat'; text: string }
+  // Would you watch this? A matching pick from your partner is a match.
+  | { type: 'pick'; id: string; title: string; kind: 'movie' | 'series'; poster: string | null; picked: boolean }
+  | { type: 'rate'; stars: number };
 
 const startLeadMs = 900;
 const readinessToleranceMs = 500;
@@ -96,6 +115,10 @@ export function createRoom(members: Members, at: number): RoomState {
     awaiting: [],
     devices: {},
     after: null,
+    picks: Object.fromEntries(members.map(({ id }) => [id, []])),
+    match: null,
+    finished: false,
+    ratings: {},
   };
 }
 
@@ -119,7 +142,24 @@ function separateGeneration(room: RoomState, positionMs: number, at: number) {
   }
 }
 
+// The title you both picked, the one picked last if there are several.
+function matchOf(room: RoomState): PickedTitle | null {
+  const [first, second] = room.members;
+  if (!first || !second) return null;
+  const theirs = room.picks[second.id] ?? [];
+  const both = (room.picks[first.id] ?? []).filter(({ id }) => theirs.some((pick) => pick.id === id));
+  return both.at(-1) ?? null;
+}
+
+// A title that is being watched is no longer something to pick.
+function clearPick(room: RoomState, id: string) {
+  for (const member of room.members) room.picks[member.id] = (room.picks[member.id] ?? []).filter((pick) => pick.id !== id);
+  room.match = matchOf(room);
+}
+
 function loadSelected(room: RoomState, item: WatchItem, positionMs: number, at: number) {
+  room.ratings = {};
+  room.finished = false;
   room.item = item;
   room.provider = item.provider;
   room.after = null;
@@ -130,6 +170,8 @@ function loadSelected(room: RoomState, item: WatchItem, positionMs: number, at: 
 }
 
 function toLobby(room: RoomState, at: number) {
+  room.ratings = {};
+  room.finished = false;
   room.item = null;
   room.provider = null;
   room.after = null;
@@ -154,6 +196,12 @@ function scheduleStart(room: RoomState, at: number) {
   }
 }
 
+const sameSet = (a: readonly string[] = [], b: readonly string[] = []) => a.length === b.length && a.every((id) => b.includes(id));
+function sameDevice(a: DeviceInfo | undefined, b: DeviceInfo): boolean {
+  return !!a && a.platform === b.platform && a.tz === b.tz && sameSet(a.providers, b.providers)
+    && (a.connected === undefined) === (b.connected === undefined) && sameSet(a.connected, b.connected);
+}
+
 // Brings rooms saved by earlier versions up to date: before `awaiting`, and
 // before the lobby, when the only film was the built-in test clip.
 export function normalized(room: RoomState): RoomState {
@@ -161,6 +209,10 @@ export function normalized(room: RoomState): RoomState {
   room.awaiting ??= [];
   room.devices ??= {};
   room.after ??= null;
+  room.picks ??= {};
+  room.match ??= null;
+  room.finished ??= false;
+  room.ratings ??= {};
   room.share.hidden ??= false;
   if (saved.provider === undefined) {
     room.provider = room.item?.provider ?? null;
@@ -274,9 +326,14 @@ export function applyCommand(
 
   switch (command.type) {
     case 'hello': {
-      const known = [...new Set(command.providers)].filter((id) => providers.some((provider) => provider.id === id));
-      const device: DeviceInfo = { platform: command.platform, providers: known };
-      if (JSON.stringify(room.devices[userId]) === JSON.stringify(device)) return ignore;
+      const known = (ids: readonly string[]) => [...new Set(ids)].filter((id) => providers.some((provider) => provider.id === id));
+      const device: DeviceInfo = {
+        platform: command.platform,
+        providers: known(command.providers),
+        ...(command.connected && { connected: known(command.connected) }),
+        ...(command.tz && { tz: command.tz }),
+      };
+      if (sameDevice(room.devices[userId], device)) return ignore;
       room.devices[userId] = device;
       break;
     }
@@ -370,6 +427,8 @@ export function applyCommand(
       const item: WatchItem = { id: `${provider.id}:${chosen.key}`, provider: provider.id, title, url: chosen.url, durationMs: 0 };
       const positionMs = Math.max(0, command.positionMs);
       if (room.phase === 'lobby') room.leaderId = userId;
+      // Watching a title you picked takes it off the list.
+      if (command.titleId) clearPick(room, command.titleId);
       if (room.share.status === 'off') loadSelected(room, item, positionMs, at);
       else {
         room.after = { kind: 'item', item, positionMs };
@@ -394,7 +453,10 @@ export function applyCommand(
       break;
     case 'play':
       if (!room.item || room.phase !== 'playback') return reject('Choose a video first.');
-      if (room.timeline.positionMs >= endOf(room)) separateGeneration(room, 0, at);
+      if (room.timeline.positionMs >= endOf(room)) {
+        room.finished = false;
+        separateGeneration(room, 0, at);
+      }
       room.timeline.intent = true;
       // Pressing play is the choice to keep watching without whoever is away.
       room.awaiting = [];
@@ -408,6 +470,7 @@ export function applyCommand(
       break;
     case 'seek':
       if (!room.item || room.phase !== 'playback') return reject('Choose a video first.');
+      room.finished = false;
       separateGeneration(room, Math.max(0, Math.min(endOf(room), command.positionMs)), at);
       break;
     case 'player': {
@@ -421,6 +484,7 @@ export function applyCommand(
       if (command.status === 'ended') {
         if (positionAt(room, at) < endOf(room) - 1_500) return ignore;
         room.timeline = { positionMs: room.item.durationMs, anchorMs: at, playing: false, intent: false };
+        room.finished = true;
       } else if (command.status !== 'ready' && room.timeline.playing) {
         const current = positionAt(room, at);
         separateGeneration(room, Math.min(current, Math.max(0, command.positionMs)), at);
@@ -429,6 +493,31 @@ export function applyCommand(
       scheduleStart(room, at);
       break;
     }
+    case 'pick': {
+      if (room.phase !== 'lobby') return reject('Go back to the room to pick films.');
+      if (!catalogId.test(command.id)) return reject('That title isn’t available to pick.');
+      const mine = room.picks[userId] ?? [];
+      if (mine.some((pick) => pick.id === command.id) === command.picked) return ignore;
+      if (command.picked) {
+        if (mine.length >= maxPicks) return reject('You have picked a lot already. Take one back first.');
+        const title = command.title.trim().replace(/\s+/g, ' ').slice(0, 200);
+        if (!title) return reject('That title isn’t available to pick.');
+        const poster = command.poster !== null && command.poster.length <= 500 && /^https:\/\//.test(command.poster) ? command.poster : null;
+        const entry: PickedTitle = { id: command.id, title, kind: command.kind, poster };
+        room.picks[userId] = [...mine, entry];
+        if (other && (room.picks[other.id] ?? []).some((pick) => pick.id === command.id)) room.match = entry;
+      } else {
+        room.picks[userId] = mine.filter((pick) => pick.id !== command.id);
+        if (room.match?.id === command.id) room.match = matchOf(room);
+      }
+      break;
+    }
+    case 'rate':
+      if (!room.item || room.phase !== 'playback' || !room.finished) return reject('Rate it once the film has finished.');
+      if (!Number.isInteger(command.stars) || command.stars < 1 || command.stars > 5) return reject('Rate it from one to five stars.');
+      if (room.ratings[userId] === command.stars) return ignore;
+      room.ratings[userId] = command.stars;
+      break;
     case 'chat': {
       const message = command.text.trim();
       if (!message || message.length > 500) return reject('Keep messages between 1 and 500 characters.');
@@ -441,6 +530,8 @@ export function applyCommand(
   return { state: room };
 }
 
-export function publicRoom({ after: _after, share: { ownerInstance: _ownerInstance, ...share }, ...visible }: RoomState) {
-  return { ...visible, share };
+// What one of you is sent. Your partner's rating stays hidden until you have
+// rated too; `rated` says who has, so you can be told they have.
+export function publicRoom({ after: _after, share: { ownerInstance: _ownerInstance, ...share }, ratings, ...visible }: RoomState, viewerId: string) {
+  return { ...visible, share, rated: Object.keys(ratings), ratings: viewerId in ratings ? ratings : {} };
 }

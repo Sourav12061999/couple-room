@@ -9,6 +9,8 @@ struct LobbyView: View {
     let signIn: (ProviderConfig) -> Void
     /// Opens the cards: search films and series and start one for both of you.
     let pick: () -> Void
+    /// Opens your streaming services.
+    let connect: () -> Void
 
     var body: some View {
         GeometryReader { window in
@@ -22,6 +24,7 @@ struct LobbyView: View {
                     ScrollView {
                         VStack(spacing: roomy ? 34 : 22) {
                             hero(wide: wide, roomy: roomy)
+                            if let partner = model.partner, !notes.isEmpty { notesCard(partner) }
                             choices(roomy: roomy)
                             RoomAlerts(model: model, also: account.error)
                             if model.solo, let current = account.account {
@@ -43,6 +46,10 @@ struct LobbyView: View {
         HStack(spacing: 8) {
             Brand(lit: model.partnerOnline)
             Spacer(minLength: 16)
+            Button("Services", action: connect)
+                .buttonStyle(RoomButton(.quiet, compact: true))
+                .help("Sign in to the services you pay for")
+                .accessibilityHint("Your streaming services, and which of you has signed in")
             RoomTools(model: model, showChat: $showChat, labelled: true)
             AccountMenu(model: account)
         }
@@ -59,6 +66,20 @@ struct LobbyView: View {
         return model.partnerOnline ? "\(partner.firstName) is here" : "\(partner.firstName) isn’t here yet"
     }
 
+    /// "Blake’s time in Dubai: 9:08 PM", from the zone their device reports.
+    private var partnerTime: String? {
+        guard let partner = model.partner, let zone = model.partnerDevice?.device?.tz,
+              let time = LocalTime.time(in: zone) else { return nil }
+        let place = LocalTime.place(in: zone).map { " in \($0)" } ?? ""
+        return "\(partner.firstName)’s time\(place): \(time)"
+    }
+
+    /// Notes your partner left while you were away.
+    private var notes: [ChatMessage] {
+        guard !model.partnerOnline, let partner = model.partner, model.unread > 0 else { return [] }
+        return Array((model.snapshot?.messages ?? []).filter { $0.userId == partner.id }.suffix(model.unread))
+    }
+
     private func hero(wide: Bool, roomy: Bool) -> some View {
         VStack(spacing: roomy ? 12 : 8) {
             Text(title)
@@ -69,9 +90,29 @@ struct LobbyView: View {
                 .font(RoomTheme.text(16, weight: .medium))
                 .foregroundStyle(model.partnerOnline ? RoomTheme.marquee : RoomTheme.mauve)
                 .accessibilityAddTraits(.updatesFrequently)
+            if let partnerTime {
+                Text(partnerTime).font(RoomTheme.text(14)).foregroundStyle(RoomTheme.mauve)
+            }
             SeatsPair(model: model, labelled: roomy)
                 .padding(.top, roomy ? 10 : 4)
         }
+    }
+
+    private func notesCard(_ partner: RoomUser) -> some View {
+        let count = notes.count
+        return VStack(alignment: .leading, spacing: 6) {
+            Text("\(count) \(count == 1 ? "note" : "notes") from \(partner.firstName)")
+                .font(RoomTheme.text(15, weight: .semibold))
+            ForEach(notes) { note in
+                Text(note.text).font(RoomTheme.text(14)).foregroundStyle(RoomTheme.mauve).lineLimit(2)
+            }
+            Button("Reply") { showChat = true }.buttonStyle(RoomButton(primary: true, compact: true)).padding(.top, 4)
+        }
+        .padding(16)
+        .frame(maxWidth: 520, alignment: .leading)
+        .background(RoomTheme.velvet, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay { RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(RoomTheme.line) }
+        .accessibilityElement(children: .contain)
     }
 
     private func choices(roomy: Bool) -> some View {

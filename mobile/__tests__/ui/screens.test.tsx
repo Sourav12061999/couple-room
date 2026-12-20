@@ -4,6 +4,7 @@ import ReactTestRenderer, { type ReactTestInstance, type ReactTestRenderer as Re
 import { AccountStore, type SecureStore } from '../../src/core/account-store.ts';
 import { WatchApi, type HttpFetch } from '../../src/core/api.ts';
 import { ProviderBrowser } from '../../src/core/browser.ts';
+import { DeviceMemory } from '../../src/core/device-memory.ts';
 import type { Account, IceServer, MediaSignal, RoomCommand, RoomSnapshot, RoomUser, ShareState, Timeline, WatchItem } from '../../src/core/protocol.ts';
 import { RoomSession, type MediaPort, type PlaybackPort, type SocketLike } from '../../src/core/room-session.ts';
 import { WebRtcMedia } from '../../src/native/webrtc-media.ts';
@@ -109,7 +110,7 @@ function roomIn(room: RoomSnapshot, { solo = false, services = allServices, titl
     api: new WatchApi(base, fetchImpl), token: 'token-1', pairId: solo ? null : 'pair-1', me, partner: solo ? null : partner,
     deviceId: 'device-12345678', instanceId: 'instance-12345678', platform: 'android',
     openSocket: () => { const socket = new FakeSocket(); sockets.push(socket); return socket; },
-    media: new FakeMedia(), playback: new FakePlayback(), browser, now: () => Date.now(),
+    media: new FakeMedia(), playback: new FakePlayback(), browser, now: () => Date.now(), memory: new DeviceMemory(new MemoryStore()),
     timers: { setTimeout: (fn, ms) => setTimeout(fn, ms), clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>) },
   });
   sessions.push(session);
@@ -498,7 +499,7 @@ test('the cards open from the lobby, and a movie starts for both of you', async 
   await act(async () => { await jest.advanceTimersByTimeAsync(0); });
   expect(texts(root)).toContain('Starts for you and Blake, on Sample film');
   await press(root, 'Watch Sync test together');
-  expect(socket.of('choose')).toEqual([{ type: 'choose', provider: 'sample', url: `${base}/sample/watch/sync-test`, title: 'Sync test', positionMs: 0 }]);
+  expect(socket.of('choose')).toEqual([{ type: 'choose', provider: 'sample', url: `${base}/sample/watch/sync-test`, title: 'Sync test', positionMs: 0, titleId: 'sample-sync-test' }]);
 });
 
 test('a series lists its episodes, and an episode starts on its own', async () => {
@@ -512,7 +513,7 @@ test('a series lists its episodes, and an episode starts on its own', async () =
   expect(texts(root)).toContain('Letters, episode 2');
   expect(buttons(root, 'Watch Letters together')).toHaveLength(0);
   await press(root, 'Watch Letters, episode 2, season 1 episode 2, together');
-  expect(socket.of('choose')).toEqual([{ type: 'choose', provider: 'sample', url: `${base}/sample/watch/letters-1x02`, title: 'Letters, season 1 episode 2', positionMs: 0 }]);
+  expect(socket.of('choose')).toEqual([{ type: 'choose', provider: 'sample', url: `${base}/sample/watch/letters-1x02`, title: 'Letters, season 1 episode 2', positionMs: 0, titleId: 'sample-letters' }]);
 });
 
 test('a Netflix title says it plays on Mac for now, and nothing is sent', async () => {
@@ -544,4 +545,125 @@ test('searching and narrowing ask the server again, and the way back returns to 
   expect(asked.at(-1)).toBe('?q=letters&type=series');
   await press(root, 'Back to the room');
   expect(texts(root)).toContain('What are we watching tonight?');
+});
+
+
+const labelled = (root: ReactTestInstance, label: string) => root.findAll((node) => node.props.accessibilityLabel === label);
+const pickOf = (id: string, title: string) => ({ id, title, kind: 'movie' as const, poster: null });
+
+test('a heart on a poster picks it, and a title you both picked is a match to watch now', async () => {
+  const { session, socket } = roomIn(snap(), { titles: cards });
+  const root = await render(screen(session));
+  await press(root, 'Pick a movie together');
+  await act(async () => { await jest.advanceTimersByTimeAsync(0); });
+  expect(texts(root)).toContain('Tap the heart on anything you’d watch. When you both pick the same one, it’s a match.');
+
+  await press(root, 'Pick Sync test');
+  expect(socket.of('pick')).toEqual([{ type: 'pick', id: 'sample-sync-test', title: 'Sync test', kind: 'movie', poster: null, picked: true }]);
+
+  await act(async () => {
+    socket.deliver({ type: 'state', room: snap({ revision: 2, picks: { a: [pickOf('sample-sync-test', 'Sync test')], b: [pickOf('tt1', 'Monsoon Letters'), pickOf('x', 'Other')] } }), serverTime: Date.now() });
+  });
+  expect(texts(root)).toContain('Blake has picked 2. Tap the heart on one of them for a match.');
+  expect(buttons(root, 'Take back your pick of Sync test')).not.toHaveLength(0);
+  expect(buttons(root, 'Monsoon Letters, Movie, 2019, on Netflix, your partner picked it')).not.toHaveLength(0);
+
+  await act(async () => {
+    const picks = { a: [pickOf('sample-sync-test', 'Sync test')], b: [pickOf('sample-sync-test', 'Sync test')] };
+    socket.deliver({ type: 'state', room: snap({ revision: 3, picks, match: pickOf('sample-sync-test', 'Sync test') }), serverTime: Date.now() });
+  });
+  expect(texts(root)).toContain('It’s a match');
+  expect(buttons(root, 'Sync test, Movie, 2026, on Sample film, you both picked it')).not.toHaveLength(0);
+  await press(root, 'Watch now: Sync test');
+  await act(async () => { await jest.advanceTimersByTimeAsync(0); });
+  await press(root, 'Watch Sync test together');
+  expect(socket.of('choose')).toEqual([expect.objectContaining({ title: 'Sync test', titleId: 'sample-sync-test' })]);
+});
+
+test('a service you haven’t signed in to says so, and takes you to connect it', async () => {
+  const { session, socket } = roomIn(snap({ devices: { b: { platform: 'android', providers: ['prime'], connected: ['prime'] } } }), { titles: cards });
+  const root = await render(screen(session));
+  await press(root, 'Pick a movie together');
+  await act(async () => { await jest.advanceTimersByTimeAsync(0); });
+  expect(buttons(root, 'Prime Video, you haven’t connected it')).not.toHaveLength(0);
+  await press(root, 'Prime Video, you haven’t connected it');
+  await act(async () => { await jest.advanceTimersByTimeAsync(0); });
+  expect(texts(root)).toContain('Connect your Prime Video account to watch it together.');
+
+  await press(root, 'Connect Prime Video');
+  expect(texts(root)).toContain('Your streaming services');
+  expect(texts(root)).toContain('Blake has it');
+  expect(texts(root)).toContain('No sign-in needed');
+  await press(root, 'Connect Prime Video');
+  expect(texts(root)).toContain('Sign in to Prime Video');
+
+  await press(root, 'Done');
+  expect(texts(root)).toContain('Prime Video connected. You and Blake can watch it together now.');
+  expect(texts(root)).toContain('Connected just now');
+  expect((socket.of('hello').at(-1) as { connected: string[] }).connected).toContain('prime');
+});
+
+test('the film ends on a rating card, your partner’s rating appears after yours, and another movie goes back to picking', async () => {
+  const { session, socket } = roomIn(snap({ phase: 'playback', provider: 'youtube', item: film, finished: true, rated: ['b'], ratings: {} }), { titles: cards });
+  const root = await render(screen(session));
+  expect(texts(root)).toContain('A long film, done.');
+  expect(texts(root)).toContain('2 min together');
+  expect(texts(root)).toContain('Blake has rated it. Rate it to see theirs.');
+  expect(buttons(root, 'Pause for both')).toHaveLength(0);
+
+  const star = root.findAll((node) => typeof node.type !== 'string' && node.props.accessibilityRole === 'radio' && node.props.accessibilityLabel === '4 stars')[0];
+  await act(async () => { await star.props.onPress(); });
+  expect(socket.of('rate')).toEqual([{ type: 'rate', stars: 4 }]);
+  await act(async () => {
+    socket.deliver({ type: 'state', room: snap({ revision: 2, phase: 'playback', provider: 'youtube', item: film, finished: true, rated: ['b', 'a'], ratings: { a: 4, b: 5 } }), serverTime: Date.now() });
+  });
+  expect(texts(root)).toContain('Blake gave it 5 stars');
+
+  await press(root, 'Another movie');
+  expect(socket.of('return')).toHaveLength(1);
+  await act(async () => { socket.deliver({ type: 'state', room: snap({ revision: 3 }), serverTime: Date.now() }); });
+  await act(async () => { await jest.advanceTimersByTimeAsync(0); });
+  expect(texts(root)).toContain('Pick a movie together');
+});
+
+test('a message from your partner pops up, counts on the chat button, and clears when you reply', async () => {
+  const { session, socket } = roomIn(snap({ phase: 'playback', provider: 'youtube', item: film }));
+  const root = await render(screen(session));
+  await act(async () => {
+    socket.deliver({ type: 'state', room: snap({ revision: 2, phase: 'playback', provider: 'youtube', item: film, messages: [{ id: 'm1', userId: 'b', text: 'okay you pick tonight', at: 1 }] }), serverTime: Date.now() });
+  });
+  expect(labelled(root, 'Blake says: okay you pick tonight')).not.toHaveLength(0);
+  expect(buttons(root, 'Open chat, 1 new message')).not.toHaveLength(0);
+  await act(async () => { await jest.advanceTimersByTimeAsync(5_100); });
+  expect(labelled(root, 'Blake says: okay you pick tonight')).toHaveLength(0);
+  expect(buttons(root, 'Open chat, 1 new message')).not.toHaveLength(0);
+
+  await press(root, 'Open chat, 1 new message');
+  expect(texts(root)).toContain('okay you pick tonight');
+  expect(buttons(root, 'Close chat')).not.toHaveLength(0);
+  expect(session.unread).toBe(0);
+});
+
+test('hearts go to your partner, and the ones they send float up', async () => {
+  const { session, socket } = roomIn(snap({ phase: 'playback', provider: 'youtube', item: film }));
+  const root = await render(screen(session));
+  await press(root, 'Send Blake a heart');
+  expect(socket.of('heart')).toHaveLength(1);
+  expect(labelled(root, 'Blake sent a heart')).toHaveLength(0);
+  await act(async () => { socket.deliver({ type: 'heart', at: 1 }); });
+  expect(labelled(root, 'Blake sent a heart')).not.toHaveLength(0);
+  await act(async () => { await jest.advanceTimersByTimeAsync(2_600); });
+  expect(labelled(root, 'Blake sent a heart')).toHaveLength(0);
+});
+
+test('your partner arriving is announced, and notes they left are waiting on the lobby', async () => {
+  const away = { a: { online: true, status: 'idle' as const }, b: { online: false, status: 'idle' as const } };
+  const { session, socket } = roomIn(snap({ players: away, devices: { b: { platform: 'android', providers: [], tz: 'Asia/Dubai' } }, messages: [{ id: 'm1', userId: 'b', text: 'stuck in a meeting', at: 1 }] }));
+  const root = await render(screen(session));
+  expect(texts(root)).toContain('Blake isn’t here yet');
+  expect(texts(root).some((line) => line.startsWith('Blake’s time in Dubai:'))).toBe(true);
+  await act(async () => { socket.deliver({ type: 'state', room: snap({ revision: 2, devices: { b: { platform: 'android', providers: [] } } }), serverTime: Date.now() }); });
+  expect(labelled(root, 'Blake is in the room')).not.toHaveLength(0);
+  await act(async () => { await jest.advanceTimersByTimeAsync(5_100); });
+  expect(labelled(root, 'Blake is in the room')).toHaveLength(0);
 });

@@ -12,7 +12,12 @@ import { useObservable } from './useObservable.ts';
 // own ProviderBrowser, not the room's, so nothing here reaches the room or
 // your partner. The service remembers the sign-in for the room's browser.
 // Mirrors SignInSheet in apple/Sources/SignInSheet.swift.
-export function SignInSheet({ provider, apiBase, onDone }: { provider: ProviderConfig; apiBase: string; onDone: () => void }) {
+export function SignInSheet({ provider, apiBase, onDone }: {
+  provider: ProviderConfig;
+  apiBase: string;
+  // `finished` is true when Done was pressed, false when the person backed out.
+  onDone: (finished: boolean) => void;
+}) {
   const insets = useSafeAreaInsets();
   const [browser] = useState(() => {
     const created = new ProviderBrowser({ platform: 'android', apiBase, now: () => performance.now() });
@@ -30,7 +35,7 @@ export function SignInSheet({ provider, apiBase, onDone }: { provider: ProviderC
     <Modal
       visible
       animationType="slide"
-      onRequestClose={() => { if (browser.canGoBack) browser.goBack(); else onDone(); }}
+      onRequestClose={() => { if (browser.canGoBack) browser.goBack(); else onDone(false); }}
     >
       <View style={[styles.sheet, { paddingTop: insets.top, paddingBottom: insets.bottom, paddingLeft: insets.left, paddingRight: insets.right }]}>
         <View style={styles.bar}>
@@ -39,7 +44,7 @@ export function SignInSheet({ provider, apiBase, onDone }: { provider: ProviderC
             <Text style={display(22)} numberOfLines={1} accessibilityRole="header">Sign in to {provider.name}</Text>
             <Text style={text(13, colors.mauve)} numberOfLines={1}>Only you can see this</Text>
           </View>
-          <Button title="Done" primary compact onPress={onDone} />
+          <Button title="Done" primary compact onPress={() => onDone(true)} />
         </View>
         <View style={styles.page}>
           {browser.provider ? (

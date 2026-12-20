@@ -14,6 +14,9 @@ enum RoomTheme {
     static let moonlight = Color(hex: 0xF5EDE3)
     static let mauve = Color(hex: 0xBBAEB8)
     static let ember = Color(hex: 0xFF9C93)
+    /// Your partner's colour in picks and messages, and "connected" in green.
+    static let ice = Color(hex: 0x9FCBF6)
+    static let ok = Color(hex: 0x9EE6B5)
     static let line = blush.opacity(0.16)
     static let surface = plush.opacity(0.42)
 
@@ -25,17 +28,18 @@ enum RoomTheme {
         }
     }
 
-    /// Cormorant Garamond italic: titles, film names and your names.
+    /// Bodoni Moda italic: titles, film names and your names.
     static func display(_ size: CGFloat) -> Font {
-        .custom("CormorantGaramond-SemiBoldItalic", size: size, relativeTo: .largeTitle)
+        .custom("BodoniModa-MediumItalic", size: size, relativeTo: .largeTitle)
     }
 
-    /// Jost: controls, status and everything you read at a glance.
+    /// Manrope: controls, status and everything you read at a glance. The
+    /// design reads in Medium, with SemiBold and Bold for labels.
     static func text(_ size: CGFloat = 16, weight: Weight = .regular) -> Font {
         let name = switch weight {
-        case .regular: "Jost-Regular"
-        case .medium: "Jost-Medium"
-        case .semibold: "Jost-SemiBold"
+        case .regular: "Manrope-Medium"
+        case .medium: "Manrope-SemiBold"
+        case .semibold: "Manrope-Bold"
         }
         return .custom(name, size: size, relativeTo: .body)
     }
