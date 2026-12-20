@@ -6,7 +6,6 @@ import com.facebook.react.ReactApplication
 import com.facebook.react.ReactHost
 import com.facebook.react.ReactNativeApplicationEntryPoint.loadReactNative
 import com.facebook.react.defaults.DefaultReactHost.getDefaultReactHost
-import com.oney.WebRTCModule.WebRTCModuleOptions
 import dev.coupleroom.app.webview.CoupleWebViewPackage
 
 class MainApplication : Application(), ReactApplication {
@@ -24,9 +23,7 @@ class MainApplication : Application(), ReactApplication {
 
   override fun onCreate() {
     super.onCreate()
-    // Screen sharing on Android 10+ needs a media projection foreground service,
-    // which react-native-webrtc starts after the person grants capture.
-    WebRTCModuleOptions.getInstance().enableMediaProjectionService = true
+    setUpCalls(this)
     loadReactNative(this)
   }
 }
