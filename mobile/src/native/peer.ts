@@ -13,6 +13,7 @@ export const mediaErrors = {
   negotiationFailed: 'The two devices could not negotiate voice and browsing video.',
   notConnected: 'Wait for your partner’s media connection.',
   microphonePermission: 'Allow microphone access to talk in the room.',
+  microphoneNeedsReconnect: 'Your mic is allowed now. Tap Reconnect voice and screen to use it.',
   audioUnavailable: 'The room could not change the microphone state.',
   captureUnavailable: 'Screen sharing is unavailable right now.',
   captureDenied: 'Screen sharing wasn’t allowed. Tap Share screen to try again.',

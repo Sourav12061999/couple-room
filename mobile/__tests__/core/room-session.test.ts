@@ -243,6 +243,28 @@ test('drops the socket after 9 s without a pong', async () => {
   expect(sockets[0].closed).toBe(true);
 });
 
+// While an Android system prompt covers the app its timers stop, so no
+// pings go out: the room is told to keep its place, and the silence doesn't
+// count against the socket.
+test('a system prompt holds the room’s place and its silence doesn’t drop the socket', async () => {
+  const { session, sockets } = setup();
+  session.open();
+  session.holdForPrompt(true);
+  expect(sockets[0].of('hold')).toEqual([{ type: 'hold', on: true }]);
+  await jest.advanceTimersByTimeAsync(30_000);
+  expect(sockets[0].closed).toBe(false);
+  const pings = sockets[0].of('ping').length;
+  session.holdForPrompt(false);
+  expect(sockets[0].of('hold')).toEqual([{ type: 'hold', on: true }, { type: 'hold', on: false }]);
+  // A ping goes out straight away, and the usual 9 s limit starts again.
+  await jest.advanceTimersByTimeAsync(250);
+  expect(sockets[0].of('ping').length).toBe(pings + 1);
+  await jest.advanceTimersByTimeAsync(8_750);
+  expect(sockets[0].closed).toBe(false);
+  await jest.advanceTimersByTimeAsync(500);
+  expect(sockets[0].closed).toBe(true);
+});
+
 test('reconnect backoff', async () => {
   const { session, sockets } = setup();
   session.open();

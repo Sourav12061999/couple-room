@@ -3,6 +3,7 @@
 // is on top. Media wraps those requests here so the app can tell them apart
 // from the person actually leaving the app.
 export class SystemPrompts {
+  onOpened?: () => void;
   onSettled?: () => void;
   private count = 0;
 
@@ -10,6 +11,7 @@ export class SystemPrompts {
 
   async around<T>(request: () => Promise<T>): Promise<T> {
     this.count += 1;
+    if (this.count === 1) this.onOpened?.();
     try {
       return await request();
     } finally {

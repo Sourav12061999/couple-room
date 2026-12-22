@@ -28,6 +28,13 @@ export interface PeerLike {
 
 export type CreatePeer = (servers: IceServer[], initiator: boolean) => PeerLike;
 
+export interface MicrophoneAccess {
+  // Whether the app may record, without asking.
+  allowed(): Promise<boolean>;
+  // Asks (a system prompt on Android) and says whether it may now.
+  request(): Promise<boolean>;
+}
+
 interface ShareSession {
   startup: Promise<void>;
   stream: MediaStream | null;
@@ -48,11 +55,14 @@ function errorText(error: unknown, fallback: string): string {
   return error instanceof Error && Object.values(mediaErrors).includes(error.message) ? error.message : fallback;
 }
 
-async function microphoneAllowed(): Promise<boolean> {
-  if (Platform.OS !== 'android') return true;
-  const result = await systemPrompts.around(() => PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.RECORD_AUDIO));
-  return result === PermissionsAndroid.RESULTS.GRANTED;
-}
+const deviceMicrophone: MicrophoneAccess = {
+  allowed: async () => Platform.OS !== 'android' || PermissionsAndroid.check(PermissionsAndroid.PERMISSIONS.RECORD_AUDIO),
+  request: async () => {
+    if (Platform.OS !== 'android') return true;
+    const result = await systemPrompts.around(() => PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.RECORD_AUDIO));
+    return result === PermissionsAndroid.RESULTS.GRANTED;
+  },
+};
 
 function release(stream: MediaStream | null, track: MediaStreamTrack | null): void {
   track?.stop();
@@ -71,7 +81,14 @@ export class WebRtcMedia extends Observable implements MediaPort {
   onConnectionLost?: () => void;
 
   private readonly createPeer: CreatePeer;
+  private readonly microphone: MicrophoneAccess;
   private peer: PeerLike | null = null;
+  // Android's voice channel opens the microphone once, when the call
+  // connects: a call that started without permission never records, even
+  // once it's given. So a call asks first, once per room.
+  private askedForMicrophone = false;
+  private peerCanRecord = true;
+  private connectAttempt = 0;
   private share: ShareSession | null = null;
   private stopping: Promise<void> | null = null;
   private microphoneStream: MediaStream | null = null;
@@ -82,17 +99,30 @@ export class WebRtcMedia extends Observable implements MediaPort {
   // Kept across shares: one started while hidden starts hidden.
   private shareHidden = false;
 
-  constructor(createPeer: CreatePeer = (servers, initiator) => new RoomPeer(servers, initiator)) {
+  constructor(
+    createPeer: CreatePeer = (servers, initiator) => new RoomPeer(servers, initiator),
+    microphone: MicrophoneAccess = deviceMicrophone,
+  ) {
     super();
     this.createPeer = createPeer;
+    this.microphone = microphone;
   }
 
   async connect(servers: IceServer[], initiator: boolean): Promise<void> {
     if (this.peer) return;
     if (this.share) await this.stopScreenShare();
     if (this.peer) return;
+    const attempt = ++this.connectAttempt;
+    let canRecord = await this.microphone.allowed();
+    if (!canRecord && !this.askedForMicrophone) {
+      this.askedForMicrophone = true;
+      canRecord = await this.microphone.request();
+    }
+    // The room went away, or another call started, while the prompt was open.
+    if (attempt !== this.connectAttempt || this.peer) throw new Error(mediaErrors.notConnected);
     const peer = this.createPeer(servers, initiator);
     this.peer = peer;
+    this.peerCanRecord = canRecord;
     peer.onSignal = (signal) => { if (this.peer === peer) this.onSignal?.(signal); };
     peer.onState = (state) => { if (this.peer === peer) this.connectionChanged(state); };
     peer.onRemoteTrack = () => { if (this.peer === peer) this.refreshRemote(); };
@@ -189,9 +219,13 @@ export class WebRtcMedia extends Observable implements MediaPort {
     const sender = peer?.audioSender;
     if (!this.connected || !peer || !sender) throw new Error(mediaErrors.notConnected);
     const request = ++this.microphoneRequest;
-    const granted = await microphoneAllowed();
+    const granted = await this.microphone.allowed() || await this.microphone.request();
     if (request !== this.microphoneRequest || this.peer !== peer || !this.connected) throw new Error(mediaErrors.notConnected);
     if (!granted) throw new Error(mediaErrors.microphonePermission);
+    if (!this.peerCanRecord) {
+      this.onConnectionLost?.();
+      throw new Error(mediaErrors.microphoneNeedsReconnect);
+    }
     const stream = await mediaDevices.getUserMedia({ audio: true, video: false });
     const track = stream.getAudioTracks()[0] ?? null;
     if (!track || request !== this.microphoneRequest || this.peer !== peer) {
@@ -284,6 +318,7 @@ export class WebRtcMedia extends Observable implements MediaPort {
   }
 
   private closePeer(): void {
+    this.connectAttempt += 1;
     this.unpublishScreenShare();
     this.connected = false;
     this.microphoneRequest += 1;

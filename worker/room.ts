@@ -1,4 +1,5 @@
 import { getRoomAccess, type AccountEnv } from './accounts';
+import { leaseEnds, leaseMs, withHold } from './lease';
 import { enabledProviders } from './providers';
 import {
   applyCommand, createRoom, normalized, presence, publicRoom, reconcilePresence,
@@ -15,13 +16,14 @@ interface Connection {
   origin: string;
   expiresAt: number;
   seenAt: number;
+  // Set while a system prompt keeps the app from pinging (lease.ts).
+  heldUntil?: number;
   rateStart: number;
   messages: number;
   lastRelay: number;
   lastHeart?: number;
 }
 interface RoomRecord { room: RoomState | null; pairId: string | null; closed: boolean; revoked: Record<string, number> }
-const leaseMs = 12_000;
 
 function integer(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
@@ -118,7 +120,7 @@ export class WatchRoom {
 
   private live(socket: WebSocket, now: number): Connection | null {
     const info = socket.readyState === WebSocket.OPEN ? tag(socket) : null;
-    if (!info || info.expiresAt <= now || info.seenAt + leaseMs <= now || (this.record.revoked[info.sessionId] ?? 0) > now) return null;
+    if (!info || info.expiresAt <= now || leaseEnds(info) <= now || (this.record.revoked[info.sessionId] ?? 0) > now) return null;
     return info;
   }
 
@@ -195,7 +197,7 @@ export class WatchRoom {
       const { userId, sessionId } = await request.json<{ userId: string; sessionId: string }>();
       const socket = this.active(userId);
       const detail = socket ? tag(socket) : null;
-      if (!socket || !detail || detail.sessionId !== sessionId || Date.now() - detail.seenAt >= leaseMs) {
+      if (!socket || !detail || detail.sessionId !== sessionId || leaseEnds(detail) <= Date.now()) {
         return Response.json({ error: 'Join the room before connecting media.' }, { status: 403 });
       }
       if (Date.now() - detail.lastRelay < 2_000) return Response.json({ error: 'Wait a moment and retry.' }, { status: 429 });
@@ -304,6 +306,10 @@ export class WatchRoom {
       event(socket, { type: 'pong', at: object.at, serverTime: now });
       return;
     }
+    if (object.type === 'hold' && typeof object.on === 'boolean') {
+      socket.serializeAttachment(withHold(details, object.on, now));
+      return;
+    }
     if (object.type === 'signal') {
       const signal = parseSignal(object.signal);
       const partner = room.members.find(({ id }) => id !== details.userId);
@@ -361,7 +367,7 @@ export class WatchRoom {
       const connection = tag(socket);
       if (!connection || socket.readyState !== WebSocket.OPEN) continue;
       const now = Date.now();
-      const deadline = Math.min(connection.expiresAt, connection.seenAt + leaseMs);
+      const deadline = Math.min(connection.expiresAt, leaseEnds(connection));
       if (deadline <= now) {
         socket.close(4000, 'Room connection expired');
         await this.remove(socket);

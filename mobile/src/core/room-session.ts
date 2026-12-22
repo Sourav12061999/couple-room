@@ -135,6 +135,7 @@ export class RoomSession extends Observable {
   private clock = new RoomClock();
   private lastPong = 0;
   private nextPing = 0;
+  private promptHeld = false;
   private socket: SocketLike | null = null;
   private running = false;
   private active = false;
@@ -507,6 +508,20 @@ export class RoomSession extends Observable {
     this.changed();
   }
 
+  // An Android system prompt (screen-sharing consent, the mic permission)
+  // stops the app's timers, so no pings go out while it is open. The room
+  // keeps your place meanwhile (worker/lease.ts), and the silence doesn't
+  // count against the connection.
+  holdForPrompt(on: boolean): void {
+    if (this.promptHeld === on) return;
+    this.promptHeld = on;
+    if (!on) {
+      this.lastPong = this.now();
+      this.nextPing = 0;
+    }
+    this.send({ type: 'hold', on });
+  }
+
   reconnectMedia(): void {
     const socket = this.socket;
     if (!socket) return;
@@ -549,7 +564,7 @@ export class RoomSession extends Observable {
     this.tickTimer = null;
     if (this.socket !== socket) return;
     const time = this.now();
-    if (time - this.lastPong > silenceLimitMs) {
+    if (!this.promptHeld && time - this.lastPong > silenceLimitMs) {
       socket.close();
       void this.socketClosed(socket);
       return;

@@ -5,6 +5,7 @@ export interface LifecycleRoom {
   open(): void;
   close(): void;
   stopSharing(): void;
+  holdForPrompt(on: boolean): void;
   readonly media: { readonly screenShareActive: boolean };
 }
 
@@ -17,7 +18,8 @@ const promptGraceMs = 1_500;
 // active. A system prompt over the app is not the background, with two
 // limits: a live share stops anyway, because the person may leave the app
 // while the prompt waits; and once the prompt ends, the room closes unless
-// the app comes back.
+// the app comes back. While a prompt is open the app's timers stop, so the
+// room is asked to keep its place.
 export class RoomLifecycle {
   private state: string;
   private graceTimer: unknown = null;
@@ -30,6 +32,7 @@ export class RoomLifecycle {
     this.prompts = prompts;
     this.timers = timers;
     this.state = initialState;
+    prompts.onOpened = () => this.room()?.holdForPrompt(true);
     prompts.onSettled = () => this.promptSettled();
   }
 
@@ -48,10 +51,12 @@ export class RoomLifecycle {
 
   dispose(): void {
     this.clearGrace();
+    this.prompts.onOpened = undefined;
     this.prompts.onSettled = undefined;
   }
 
   private promptSettled(): void {
+    this.room()?.holdForPrompt(false);
     if (this.state !== 'background') return;
     this.clearGrace();
     this.graceTimer = this.timers.setTimeout(() => {

@@ -1,6 +1,7 @@
 import { MediaStream, mediaDevices } from 'react-native-webrtc';
 import type { MediaSignal } from '../../src/core/protocol.ts';
-import { WebRtcMedia, type PeerLike } from '../../src/native/webrtc-media.ts';
+import { mediaErrors } from '../../src/native/peer.ts';
+import { WebRtcMedia, type MicrophoneAccess, type PeerLike } from '../../src/native/webrtc-media.ts';
 
 class FakeTrack {
   stop = jest.fn();
@@ -158,4 +159,99 @@ test('a share started while hidden stays hidden until shown', async () => {
   expect(peer.videoSender.tracks).toEqual([null]);
   media.setScreenShareHidden(false);
   expect(peer.videoSender.tracks).toEqual([null, capture.tracks[0]]);
+});
+
+// Android's voice channel opens the microphone once, when the call connects.
+// Without permission by then it never records, even after permission
+// arrives, so the call asks first.
+class FakeMicrophone implements MicrophoneAccess {
+  granted = false;
+  answer = true;
+  requests = 0;
+  log: string[];
+  constructor(log: string[]) { this.log = log; }
+  async allowed() { return this.granted; }
+  async request() {
+    this.requests += 1;
+    this.log.push('ask');
+    this.granted = this.answer;
+    return this.granted;
+  }
+}
+
+function withMicrophone() {
+  const log: string[] = [];
+  const microphone = new FakeMicrophone(log);
+  const peers: FakePeer[] = [];
+  const media = new WebRtcMedia(() => {
+    log.push('peer');
+    const peer = new FakePeer();
+    peers.push(peer);
+    return peer as unknown as PeerLike;
+  }, microphone);
+  return { media, microphone, peers, log };
+}
+
+test('a call asks for the microphone before it starts', async () => {
+  const { media, log } = withMicrophone();
+  await media.connect([], true);
+  expect(log).toEqual(['ask', 'peer']);
+});
+
+test('a call does not ask when the microphone is already allowed', async () => {
+  const { media, microphone, log } = withMicrophone();
+  microphone.granted = true;
+  await media.connect([], true);
+  expect(log).toEqual(['peer']);
+});
+
+test('a refused microphone is asked for once: later calls start without asking', async () => {
+  const { media, microphone, log } = withMicrophone();
+  microphone.answer = false;
+  await media.connect([], true);
+  await media.disconnect();
+  await media.connect([], true);
+  expect(log).toEqual(['ask', 'peer', 'peer']);
+  expect(microphone.requests).toBe(1);
+});
+
+test('a call that ends while the microphone prompt is open does not start', async () => {
+  const log: string[] = [];
+  let answer!: (granted: boolean) => void;
+  const microphone: MicrophoneAccess = {
+    allowed: async () => false,
+    request: () => new Promise((resolve) => { answer = resolve; }),
+  };
+  const media = new WebRtcMedia(() => { log.push('peer'); return new FakePeer() as unknown as PeerLike; }, microphone);
+  const connecting = media.connect([], true);
+  await Promise.resolve();
+  await media.disconnect();
+  answer(true);
+  await expect(connecting).rejects.toThrow(mediaErrors.notConnected);
+  expect(log).toEqual([]);
+});
+
+test('a microphone allowed after the call started asks for the call to be rebuilt', async () => {
+  const { media, microphone, peers } = withMicrophone();
+  microphone.answer = false;
+  await media.connect([], true);
+  peers[0].onState?.('connected');
+  const lost = jest.fn();
+  media.onConnectionLost = lost;
+  microphone.answer = true;
+  await expect(media.setMicrophoneEnabled(true)).rejects.toThrow(mediaErrors.microphoneNeedsReconnect);
+  expect(userMedia).not.toHaveBeenCalled();
+  expect(lost).toHaveBeenCalledTimes(1);
+  expect(media.microphoneEnabled).toBe(false);
+});
+
+test('turning the microphone on asks only when it is not allowed yet', async () => {
+  const { media, microphone, peers } = withMicrophone();
+  microphone.granted = true;
+  await media.connect([], true);
+  peers[0].onState?.('connected');
+  userMedia.mockResolvedValue(new FakeStream([new FakeTrack('mic')]));
+  await media.setMicrophoneEnabled(true);
+  expect(microphone.requests).toBe(0);
+  expect(media.microphoneEnabled).toBe(true);
 });

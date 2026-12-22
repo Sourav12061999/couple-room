@@ -7,6 +7,7 @@ class FakeRoom {
   open() { this.calls.push('open'); }
   close() { this.calls.push('close'); }
   stopSharing() { this.calls.push('stopSharing'); }
+  holdForPrompt(on: boolean) { this.calls.push(`hold:${on}`); }
 }
 
 const timers = {
@@ -46,12 +47,12 @@ test('a system prompt over the app does not close the room', async () => {
   const consent = pendingPrompt(prompts);
   expect(prompts.open).toBe(true);
   lifecycle.change('background');
-  expect(room.calls).toEqual([]);
+  expect(room.calls).toEqual(['hold:true']);
   consent.finish();
   await consent.done;
   lifecycle.change('active');
   jest.advanceTimersByTime(5_000);
-  expect(room.calls).toEqual(['open']);
+  expect(room.calls).toEqual(['hold:true', 'hold:false', 'open']);
   expect(prompts.open).toBe(false);
 });
 
@@ -61,11 +62,11 @@ test('a prompt that ends while the app stays in the background closes the room',
   lifecycle.change('background');
   consent.finish();
   await consent.done;
-  expect(room.calls).toEqual([]);
+  expect(room.calls).toEqual(['hold:true', 'hold:false']);
   jest.advanceTimersByTime(1_499);
-  expect(room.calls).toEqual([]);
+  expect(room.calls).toEqual(['hold:true', 'hold:false']);
   jest.advanceTimersByTime(1);
-  expect(room.calls).toEqual(['close']);
+  expect(room.calls).toEqual(['hold:true', 'hold:false', 'close']);
 });
 
 test('backgrounding during a prompt stops a live share', () => {
@@ -73,11 +74,26 @@ test('backgrounding during a prompt stops a live share', () => {
   room.media.screenShareActive = true;
   pendingPrompt(prompts);
   lifecycle.change('background');
-  expect(room.calls).toEqual(['stopSharing']);
+  expect(room.calls).toEqual(['hold:true', 'stopSharing']);
 });
 
 test('a refused prompt still clears the open flag', async () => {
   const prompts = new SystemPrompts();
   await expect(prompts.around(() => Promise.reject(new Error('NotAllowedError')))).rejects.toThrow('NotAllowedError');
   expect(prompts.open).toBe(false);
+});
+
+// Android stops the app's timers while a prompt covers it, so the room is
+// told to keep its place (worker/lease.ts) until the prompt ends.
+test('a system prompt holds the room’s place until it ends', async () => {
+  const { room, prompts } = setup();
+  const first = pendingPrompt(prompts);
+  const second = pendingPrompt(prompts);
+  expect(room.calls).toEqual(['hold:true']);
+  first.finish();
+  await first.done;
+  expect(room.calls).toEqual(['hold:true']);
+  second.finish();
+  await second.done;
+  expect(room.calls).toEqual(['hold:true', 'hold:false']);
 });

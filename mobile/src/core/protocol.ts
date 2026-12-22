@@ -119,6 +119,7 @@ export type RoomCommand =
   | { type: 'rate'; stars: number }
   | { type: 'heart' }
   | { type: 'ping'; at: number }
+  | { type: 'hold'; on: boolean }
   | { type: 'signal'; signal: MediaSignal; mediaGeneration: number };
 
 // A friendly name from an email address: "alex.smith+films@x" is "Alex Smith",

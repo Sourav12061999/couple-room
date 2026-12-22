@@ -197,6 +197,68 @@ test('a verified pair uses the Worker and two room sockets', { timeout: 30_000 }
   }
 });
 
+test('a phone held by a system prompt stays in the room while it is quiet', { timeout: 40_000 }, async () => {
+  const runtime = await startCloudflareRuntime();
+  const origin = 'http://localhost';
+  const json = async (path: string, options: { method?: string; token?: string; body?: object } = {}) => {
+    const response = await runtime.dispatchFetch(`${origin}${path}`, {
+      method: options.method ?? 'GET',
+      headers: {
+        ...(options.token ? { authorization: `Bearer ${options.token}` } : {}),
+        ...(options.body ? { 'content-type': 'application/json' } : {}),
+      },
+      body: options.body ? JSON.stringify(options.body) : undefined,
+    });
+    return { status: response.status, body: await response.json() };
+  };
+  const register = async (email: string) => {
+    const code = await json('/v1/auth/code', { method: 'POST', body: { email } });
+    return (await json('/v1/auth/verify', { method: 'POST', body: { email, code: code.body.debugCode } })).body;
+  };
+  const attach = async (token: string, deviceId: string) => {
+    const response = await runtime.dispatchFetch(`${origin}/v1/room?v=2&deviceId=${deviceId}&instanceId=${deviceId}-app`, {
+      headers: { authorization: `Bearer ${token}`, upgrade: 'websocket' },
+    });
+    assert.equal(response.status, 101);
+    const socket = response.webSocket!;
+    const inbox: Array<any> = [];
+    socket.addEventListener('message', (event) => inbox.push(JSON.parse(String(event.data))));
+    socket.accept();
+    return { socket, inbox };
+  };
+  try {
+    const phone = await register('held-phone@example.com');
+    const partner = await register('held-partner@example.com');
+    await json('/v1/pair/invite', { method: 'POST', token: phone.token, body: { email: partner.user.email } });
+    const account = await json('/v1/account', { token: partner.token });
+    await json('/v1/pair/accept', { method: 'POST', token: partner.token, body: { id: account.body.invitations[0].id } });
+    const [held, other] = [await attach(phone.token, 'held-device'), await attach(partner.token, 'other-device')];
+    const latest = () => other.inbox.findLast((entry) => entry.type === 'state')?.room;
+    for (let i = 0; i < 200 && !latest()?.players[phone.user.id]?.online; i += 1) await new Promise((resolve) => setTimeout(resolve, 15));
+    assert.equal(latest().players[phone.user.id].online, true);
+    const mediaGeneration = latest().mediaGeneration;
+
+    // Android's screen-sharing consent is open: the phone's timers stop, so
+    // it sends nothing for longer than the 12 s lease.
+    held.socket.send(JSON.stringify({ type: 'hold', on: true }));
+    for (let waited = 0; waited < 13_500; waited += 1_500) {
+      await new Promise((resolve) => setTimeout(resolve, 1_500));
+      other.socket.send(JSON.stringify({ type: 'ping', at: waited }));
+    }
+    other.socket.send(JSON.stringify({ type: 'chat', text: 'still there?' }));
+    for (let i = 0; i < 200 && !latest()?.messages.some((entry: any) => entry.text === 'still there?'); i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    assert.equal(latest().messages.at(-1).text, 'still there?');
+    assert.equal(latest().players[phone.user.id].online, true, 'the held phone is still in the room');
+    assert.equal(latest().mediaGeneration, mediaGeneration, 'the call was not rebuilt');
+    held.socket.close();
+    other.socket.close();
+  } finally {
+    await runtime.dispose();
+  }
+});
+
 test('the sample service serves its pages where the app can open them', { timeout: 10_000 }, async () => {
   const runtime = await startCloudflareRuntime();
   try {

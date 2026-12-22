@@ -43,6 +43,7 @@ class SimulatedPage implements BrowserPort {
   url = '';
   position = 0;
   paused = true;
+  ended = false;
   private mounted = -1;
   private readonly browser: ProviderBrowser;
   constructor(browser: ProviderBrowser) {
@@ -58,6 +59,7 @@ class SimulatedPage implements BrowserPort {
     this.url = url;
     this.position = 0;
     this.paused = true;
+    this.ended = false;
     this.post({ t: 'page', url, title: url.includes('/watch/') ? 'Sync test' : 'Sample film' });
     if (url.includes('/watch/')) this.report();
   }
@@ -65,17 +67,26 @@ class SimulatedPage implements BrowserPort {
     const command = JSON.parse(/command\((.*)\)$/s.exec(js)![1]);
     if (command.op === 'play') this.paused = false;
     else if (command.op === 'pause') this.paused = true;
-    else if (command.op === 'seek') this.position = command.ms;
-    else return;
+    else if (command.op === 'seek') {
+      this.position = command.ms;
+      this.ended = false;
+    } else return;
     this.report();
   }
   goBack() {}
+  // The film plays to its end: an HTML video stops there, paused and ended.
+  finish() {
+    this.position = 90_000;
+    this.paused = true;
+    this.ended = true;
+    this.report();
+  }
   pressPlay() {
     this.post({ t: 'started', url: this.url, title: 'Sync test', positionMs: this.position, durationMs: 90_000 });
     this.report();
   }
   private report() {
-    this.post({ t: 'video', frame: 'main', positionMs: this.position, durationMs: 90_000, paused: this.paused, waiting: false, ended: false, muted: false, rate: 1, ad: false, ready: true });
+    this.post({ t: 'video', frame: 'main', positionMs: this.position, durationMs: 90_000, paused: this.paused, waiting: false, ended: this.ended, muted: false, rate: 1, ad: false, ready: true });
   }
   private post(message: object) {
     this.browser.receive(JSON.stringify(message), performance.now());
@@ -285,6 +296,60 @@ test('two mobile cores pick an episode from the cards and both start it', { time
     picker.chooseTitle('netflix', 'https://www.netflix.com/watch/80057281', 'Monsoon Letters');
     await until(() => picker.error?.startsWith('Netflix plays on Mac for now') === true, 'the device reason');
     assert.equal(picker.snapshot?.phase, 'lobby');
+  } finally {
+    first.room?.close();
+    second.room?.close();
+    await runtime.dispose();
+  }
+});
+
+test('watching it again after the film ends starts it over for both', { timeout: 60_000 }, async () => {
+  const runtime = await startCloudflareRuntime();
+  const fetchImpl: HttpFetch = (url, init) => runtime.dispatchFetch(url, init);
+  const openSocket = socketThrough(runtime);
+  let ids = 200;
+  const pages = new Map<string, SimulatedPage>();
+  const device = () => {
+    const api = new WatchApi('http://localhost', fetchImpl);
+    return new AccountStore({
+      api, store: new MemoryStore(), showDebugCode: true, newId: () => `mobile-device-${++ids}`,
+      createRoom: ({ token, pairId, me, partner, deviceId }) => {
+        const browser = new ProviderBrowser({ platform: 'android', apiBase: api.base, now: () => performance.now() });
+        pages.set(me.id, new SimulatedPage(browser));
+        return new RoomSession({
+          api, token, pairId, me, partner, deviceId, instanceId: `${deviceId}-app`, platform: 'android',
+          openSocket, media: new OfflineMedia(), playback: new PlaybackController(browser), browser, now: () => performance.now(), timers: systemTimers,
+        });
+      },
+    });
+  };
+  const [first, second] = [device(), device()];
+  try {
+    for (const [store, email] of [[first, 'again-one@example.com'], [second, 'again-two@example.com']] as const) {
+      await store.sendCode(email);
+      await store.confirmCode(store.localCode!);
+      assert.equal(store.error, null);
+    }
+    await first.invite('again-two@example.com');
+    await second.refresh();
+    await second.answer(second.account!.invitations.find((entry) => entry.direction === 'incoming')!, true);
+    await first.refresh();
+    await until(() => first.room && second.room, 'both rooms');
+    const rooms = [first.room!, second.room!];
+    await until(() => rooms.every((room) => room.connected && room.partnerOnline && room.snapshot?.phase === 'lobby'), 'both in the lobby');
+
+    rooms[0].chooseTitle('sample', 'http://localhost/sample/watch/sync-test', 'Sync test');
+    await until(() => rooms.every((room) => room.snapshot?.timeline.playing), 'both players to start');
+    // Close to the end, so the film finishes within the test.
+    rooms[0].seek(88_800);
+    await until(() => rooms.every((room) => room.finished), 'the end of the film');
+    for (const page of pages.values()) page.finish();
+
+    rooms[1].command('play');
+    await until(() => rooms.every((room) => !room.finished), 'the end screen to close');
+    await until(() => rooms.every((room) => room.snapshot?.timeline.playing), 'both players to start over');
+    assert.ok(rooms.every((room) => room.snapshot!.timeline.positionMs === 0));
+    assert.ok(rooms.every((room) => room.error === null), String(rooms.map((room) => room.error)));
   } finally {
     first.room?.close();
     second.room?.close();
