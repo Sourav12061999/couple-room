@@ -18,7 +18,7 @@ class FakeSocket implements SocketLike {
   url: string;
   token: string;
   onmessage: ((text: string) => void) | null = null;
-  onclose: (() => void) | null = null;
+  onclose: ((closed?: { refused: boolean }) => void) | null = null;
   constructor(url: string, token: string) {
     this.url = url;
     this.token = token;
@@ -27,6 +27,8 @@ class FakeSocket implements SocketLike {
   close() { this.closed = true; }
   deliver(event: object) { this.onmessage?.(JSON.stringify(event)); }
   drop() { this.onclose?.(); }
+  // The server turned the connection away: the room is open on another device.
+  refuse() { this.onclose?.({ refused: true }); }
   of(type: string) { return this.sent.filter((entry) => entry.type === type); }
 }
 
@@ -265,23 +267,34 @@ test('a system prompt holds the room’s place and its silence doesn’t drop th
   expect(sockets[0].closed).toBe(true);
 });
 
-test('reconnect backoff', async () => {
+test('reconnect backoff keeps trying, at most 15 s apart', async () => {
   const { session, sockets } = setup();
   session.open();
-  for (const [index, wait] of [500, 1_000, 2_000].entries()) {
+  for (const [index, wait] of [500, 1_000, 2_000, 4_000, 8_000, 15_000, 15_000].entries()) {
     sockets[index].drop();
     await jest.advanceTimersByTimeAsync(wait - 1);
     expect(sockets).toHaveLength(index + 1);
     await jest.advanceTimersByTimeAsync(1);
     expect(sockets).toHaveLength(index + 2);
+    expect(session.error).toBe(index >= 3 ? 'Can’t reach the room. Still trying to reconnect.' : null);
   }
-  sockets[3].drop();
-  await settle();
-  expect(session.error).toBe('Couldn’t reach the room. Retry here, or use this device if you’re connected elsewhere.');
-  await jest.advanceTimersByTimeAsync(20_000);
-  expect(sockets).toHaveLength(4);
+  expect(session.openElsewhere).toBe(false);
+});
+
+test('a room open on your other device stops trying and offers to move it here', async () => {
+  const { session, sockets } = setup();
   session.open();
-  expect(sockets).toHaveLength(5);
+  sockets[0].refuse();
+  await settle();
+  expect(session.error).toBe('The room is open on your other device.');
+  expect(session.openElsewhere).toBe(true);
+  await jest.advanceTimersByTimeAsync(60_000);
+  expect(sockets).toHaveLength(1);
+  session.close();
+  session.open(true);
+  expect(sockets).toHaveLength(2);
+  expect(sockets[1].url).toContain('takeover=1');
+  expect(session.openElsewhere).toBe(false);
 });
 
 test('a dropped room says playback will wait', async () => {

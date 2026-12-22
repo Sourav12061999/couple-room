@@ -8,10 +8,15 @@ interface NativeWebSocket {
   onopen: (() => void) | null;
   onmessage: ((event: { data: unknown }) => void) | null;
   onerror: (() => void) | null;
-  onclose: (() => void) | null;
+  onclose: ((event?: { reason?: string }) => void) | null;
   send(text: string): void;
   close(): void;
 }
+
+// OkHttp reports a refused upgrade as "Expected HTTP 101 response but was
+// '<code> <message>'". The room answers 409 when it's open on your other
+// device, which is no reason to keep trying.
+const refusedUpgrade = /but was '409\b/;
 
 type WebSocketConstructor = new (url: string, protocols: null, options: { headers: Record<string, string> }) => NativeWebSocket;
 
@@ -43,9 +48,9 @@ export function nativeSocketOpener(Impl: WebSocketConstructor): OpenSocket {
     };
     ws.onmessage = (event) => { if (typeof event.data === 'string') socket.onmessage?.(event.data); };
     ws.onerror = () => undefined;
-    ws.onclose = () => {
+    ws.onclose = (event) => {
       live = false;
-      socket.onclose?.();
+      socket.onclose?.({ refused: refusedUpgrade.test(event?.reason ?? '') });
     };
     return socket;
   };

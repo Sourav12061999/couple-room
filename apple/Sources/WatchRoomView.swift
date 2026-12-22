@@ -142,8 +142,10 @@ struct RoomAlerts: View {
                             Button("Reconnect voice and screen") { model.reconnectMedia() }
                         }
                         if offline {
-                            Button("Reconnect") { model.open() }
-                            Button("Use this device") { model.close(); model.open(takeover: true) }
+                            Button("Reconnect") { model.close(); model.open() }
+                            if model.openElsewhere {
+                                Button("Use this device") { model.close(); model.open(takeover: true) }
+                            }
                         }
                     }
                     .buttonStyle(RoomButton(compact: true))

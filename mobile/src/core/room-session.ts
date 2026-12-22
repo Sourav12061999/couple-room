@@ -19,8 +19,12 @@ export interface SocketLike {
   send(text: string): void;
   close(): void;
   onmessage: ((text: string) => void) | null;
-  onclose: (() => void) | null;
+  onclose: ((closed?: SocketClosed) => void) | null;
 }
+
+// How a room socket ended. Refused means the room turned it away because it
+// is open on your other device.
+export interface SocketClosed { refused: boolean }
 
 export type OpenSocket = (url: string, token: string) => SocketLike;
 
@@ -83,7 +87,10 @@ const alertForMs = 5_000;
 const pingEveryMs = 2_500;
 const silenceLimitMs = 9_000;
 const tickMs = 250;
-const maxFailures = 4;
+// After this many failed tries in a row the room says it can't reach the
+// server, and keeps trying, waiting longer each time up to the longest wait.
+const noticeAfterFailures = 4;
+const longestReconnectWaitMs = 15_000;
 const maxQueuedSignals = 75;
 
 function message(error: unknown): string {
@@ -118,6 +125,8 @@ export class RoomSession extends Observable {
   ownsShare = false;
   mediaNeedsReconnect = false;
   error: string | null = null;
+  // The room turned this device away because it's open on your other one.
+  openElsewhere = false;
 
   private readonly api: WatchApi;
   private readonly token: string;
@@ -339,6 +348,7 @@ export class RoomSession extends Observable {
     this.running = true;
     this.active = true;
     this.failures = 0;
+    this.openElsewhere = false;
     this.connect(takeover);
   }
 
@@ -556,7 +566,7 @@ export class RoomSession extends Observable {
       this.receive(event);
       this.failures = 0;
     };
-    socket.onclose = () => { void this.socketClosed(socket); };
+    socket.onclose = (closed) => { void this.socketClosed(socket, closed?.refused === true); };
     this.tick(socket);
   }
 
@@ -580,10 +590,17 @@ export class RoomSession extends Observable {
     this.tickTimer = this.timers.setTimeout(() => this.tick(socket), tickMs);
   }
 
-  private async socketClosed(socket: SocketLike): Promise<void> {
+  private async socketClosed(socket: SocketLike, refused = false): Promise<void> {
     if (this.socket !== socket || !this.active) return;
     const wasConnected = this.connected;
     this.disconnectRoom();
+    if (refused) {
+      this.error = 'The room is open on your other device.';
+      this.openElsewhere = true;
+      this.running = false;
+      this.changed();
+      return;
+    }
     if (wasConnected) this.error = 'Connection interrupted. Playback will wait for both of you.';
     this.changed();
     const allowed = await this.refreshAccess();
@@ -603,13 +620,12 @@ export class RoomSession extends Observable {
       return;
     }
     this.failures += 1;
-    if (this.failures >= maxFailures) {
-      this.error = 'Couldn’t reach the room. Retry here, or use this device if you’re connected elsewhere.';
-      this.running = false;
+    if (this.failures >= noticeAfterFailures) {
+      this.error = 'Can’t reach the room. Still trying to reconnect.';
       this.changed();
-      return;
     }
-    this.reconnectTimer = this.timers.setTimeout(() => this.connect(false), 500 * 2 ** (this.failures - 1));
+    const waitMs = Math.min(500 * 2 ** (this.failures - 1), longestReconnectWaitMs);
+    this.reconnectTimer = this.timers.setTimeout(() => this.connect(false), waitMs);
   }
 
   private async refreshAccess(): Promise<'allowed' | 'paired' | 'ended'> {

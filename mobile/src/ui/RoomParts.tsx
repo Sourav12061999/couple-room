@@ -77,8 +77,8 @@ export function RoomNotices({ room, style }: { room: RoomSession; style?: object
       {room.error ? <Notice message={room.error} /> : null}
       <View style={styles.row}>
         {room.mediaNeedsReconnect ? <Button title="Reconnect voice and screen" compact onPress={() => room.reconnectMedia()} /> : null}
-        {offline ? <Button title="Reconnect" compact onPress={() => room.open()} /> : null}
-        {offline ? <Button title="Use this device" compact onPress={() => { room.close(); room.open(true); }} /> : null}
+        {offline ? <Button title="Reconnect" compact onPress={() => { room.close(); room.open(); }} /> : null}
+        {offline && room.openElsewhere ? <Button title="Use this device" compact onPress={() => { room.close(); room.open(true); }} /> : null}
       </View>
     </View>
   );

@@ -29,6 +29,8 @@ final class RoomModel {
     private(set) var connectedServices: Set<String>
     var microphone: Bool { media.microphoneEnabled }
     var error: String?
+    /// The room turned this Mac away because it's open on your other device.
+    private(set) var openElsewhere = false
     /// Called when a room of your own closes because you paired; the app
     /// opens the shared room instead.
     var onPaired: (() -> Void)?
@@ -241,6 +243,7 @@ final class RoomModel {
     func open(takeover: Bool = false) {
         guard connection == nil else { return }
         active = true
+        openElsewhere = false
         connection = Task { [weak self] in await self?.keepConnected(takeover: takeover) }
     }
 
@@ -299,8 +302,15 @@ final class RoomModel {
             } catch {
                 guard socket === ws, active, !Task.isCancelled else { return }
                 let wasConnected = connected
+                let status = (ws.response as? HTTPURLResponse)?.statusCode
                 ws.cancel(with: .goingAway, reason: nil)
                 disconnectRoom()
+                if RoomRetry.refused(status: status) {
+                    self.error = RoomRetry.openElsewhere
+                    openElsewhere = true
+                    connection = nil
+                    return
+                }
                 if wasConnected { self.error = "Connection interrupted. Playback will wait for both of you." }
                 switch await refreshAccess() {
                 case .paired:
@@ -317,12 +327,8 @@ final class RoomModel {
                     break
                 }
                 failures += 1
-                if failures >= 4 {
-                    self.error = "Couldn’t reach the room. Retry here, or use this device if you’re connected elsewhere."
-                    connection = nil
-                    return
-                }
-                try? await Task.sleep(for: .milliseconds(500 * (1 << (failures - 1))))
+                if let notice = RoomRetry.notice(afterFailures: failures) { self.error = notice }
+                try? await Task.sleep(for: .milliseconds(RoomRetry.waitMs(afterFailures: failures)))
             }
         }
     }

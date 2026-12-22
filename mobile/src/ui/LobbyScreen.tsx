@@ -138,8 +138,8 @@ export function LobbyScreen({ room, store, account, chatOpen, onChat, onSignIn, 
                 reason={reasonFor(provider)}
                 opening={opening === provider.id}
                 onOpen={() => open(provider)}
-                onSignIn={(provider.platforms as string[]).includes('android') && provider.android?.privateSignin !== false ? () => onSignIn(provider) : null}
-                stub={(provider.platforms as string[]).includes('android') ? 'Plays without signing in' : 'Sign in on your Mac'}
+                onSignIn={(provider.platforms as string[]).includes('android') && provider.android?.privateSignin !== false && !room.connectedTo(provider.id) ? () => onSignIn(provider) : null}
+                stub={!(provider.platforms as string[]).includes('android') ? 'Sign in on your Mac' : provider.account === false ? 'Plays without signing in' : 'Connected'}
               />
             ))}
           </View>

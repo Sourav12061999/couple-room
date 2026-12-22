@@ -136,7 +136,8 @@ struct LobbyView: View {
                         reason: model.availability(provider).reason,
                         ready: ready,
                         together: model.partnerOnline,
-                        canSignIn: provider.plays(on: model.platform),
+                        canSignIn: provider.plays(on: model.platform) && !model.connectedTo(provider.id),
+                        stubNote: provider.account ? "Connected" : "Plays without signing in",
                         height: roomy ? 172 : 150,
                         open: { model.openService(provider.id) },
                         signIn: { signIn(provider) }
@@ -165,6 +166,9 @@ private struct ServiceTicket: View {
     let ready: Bool
     let together: Bool
     let canSignIn: Bool
+    /// What the stub says when there's nothing to sign in to. Mirrors
+    /// LobbyScreen.tsx.
+    let stubNote: String
     let height: CGFloat
     let open: () -> Void
     let signIn: () -> Void
@@ -203,6 +207,8 @@ private struct ServiceTicket: View {
                         .buttonStyle(QuietLink())
                         .help("Sign in to \(provider.name) privately. Your partner never sees this.")
                         .accessibilityLabel("Sign in to \(provider.name)")
+                } else {
+                    Text(stubNote).font(RoomTheme.text(13)).foregroundStyle(RoomTheme.mauve)
                 }
                 Spacer()
                 // Admit two.
